@@ -24,7 +24,6 @@ from uptray.core.arch_news import NewsItem, fetch_news, new_items, newest_marker
 from uptray.core.checkers import check_all, find_terminal, has_package_sources, total_updates
 from uptray.core.config import load_config, save_config
 from uptray.core.history import parse_pacman_log
-from uptray.core.links import upstream_url
 from uptray.core.logging import get_logger
 from uptray.core.maintenance import maintenance_summary
 from uptray.core.models import CheckResult, Config
@@ -74,7 +73,6 @@ from uptray.gui.tray_logic import (
 APP_NAME = "Uptray"
 APP_ID = "uptray"
 _ICON_NAME = "uptray"
-_MAX_MENU_PACKAGES = 15
 _MAX_NEWS_ITEMS = 8
 _CHECK_SHUTDOWN_TIMEOUT_MS = 10_000
 
@@ -222,6 +220,7 @@ class Tray(QSystemTrayIcon):
     # Menu construction
 
     def _build_menu(self) -> None:
+        """Rebuild the menu. Rows keep their places; only the news and run rows come and go."""
         apply_theme(self._menu)
         self._menu.clear()
         self._action_status = self._menu.addAction("Idle")
@@ -229,47 +228,49 @@ class Tray(QSystemTrayIcon):
         status_font = self._action_status.font()
         status_font.setBold(True)
         self._action_status.setFont(status_font)
-        self._menu.addSeparator()
-        self._add_action("Check now", "view-refresh", self._check_now)
-        self._add_action("View updates", "software-updates-available", self._show_updates)
-        package_total = self._package_total()
-        if package_total > 0 and not self._verifying:
-            self._add_action(
-                "Preview updates", "document-print-preview", self._preview_topgrade
-            )
-            self._menu.addSeparator()
-            for result in self._results:
-                if result.updates and result.source != "reboot":
-                    self._add_source_menu(result)
-
-        if self._news_items:
-            self._menu.addSeparator()
-            self._add_news_menu()
-
-        self._menu.addSeparator()
         self._action_open_run = self._add_action(
             "Open current run", "window-restore", self._open_current_run
         )
         self._action_open_run.setVisible(self._active_run() is not None)
+        self._menu.addSeparator()
+        self._action_check = self._add_action("Check now", "view-refresh", self._check_now)
+        self._add_action("View updates", "software-updates-available", self._show_updates)
         run_action = self._add_action("Update now", "system-run", self._run_topgrade)
         run_font = run_action.font()
         run_font.setBold(True)
         run_action.setFont(run_font)
         self._add_action("Update in terminal", "utilities-terminal", self._run_topgrade_terminal)
+        self._add_action("Preview updates", "document-print-preview", self._preview_topgrade)
+        if self._news_items:
+            # Browsing packages belongs to the updates dialog; news is the one submenu.
+            self._menu.addSeparator()
+            self._add_news_menu()
         self._menu.addSeparator()
         self._add_action("Update history…", "document-open-recent", self._show_history)
         self._add_action("Maintenance…", "user-trash", self._check_maintenance)
         self._add_action("Settings…", "preferences-system", self._open_settings)
-        self._menu.addSeparator()
-        snooze_menu = self._menu.addMenu("Snooze")
-        snooze_menu.addAction("Snooze 1 hour", lambda: self._snooze(1))
+        self._snooze_menu = self._menu.addMenu("Snooze")
+        self._snooze_menu.addAction("Snooze 1 hour", lambda: self._snooze(1))
         hours = self._cfg.tray.snooze_hours
         if hours != 1:  # a setting of 1 is the entry just above; do not list it twice
-            snooze_menu.addAction(f"Snooze {count(hours, 'hour')}", lambda: self._snooze(hours))
-        snooze_menu.addAction("Snooze until tomorrow", self._snooze_until_tomorrow)
-        snooze_menu.addAction("Cancel snooze", lambda: self._snooze(None))
+            self._snooze_menu.addAction(
+                f"Snooze {count(hours, 'hour')}", lambda: self._snooze(hours)
+            )
+        self._snooze_menu.addAction("Snooze until tomorrow", self._snooze_until_tomorrow)
+        # The same row with the opposite meaning, once a snooze is on.
+        self._action_cancel_snooze = self._add_action(
+            "Cancel snooze", "process-stop", lambda: self._snooze(None)
+        )
         self._menu.addSeparator()
         self._add_action("Quit", "application-exit", self._quit)
+        self._sync_snooze_rows()
+
+    def _sync_snooze_rows(self) -> None:
+        """While snoozed, the Snooze row cancels and Check now says what it does."""
+        snoozed = self._is_snoozed()
+        self._snooze_menu.menuAction().setVisible(not snoozed)
+        self._action_cancel_snooze.setVisible(snoozed)
+        self._action_check.setText("Check now (ends snooze)" if snoozed else "Check now")
 
     def _add_action(self, label: str, icon_name: str, slot: Callable[[], object]) -> QAction:
         """Add a menu action with a themed icon when the platform provides one."""
@@ -278,25 +279,6 @@ class Tray(QSystemTrayIcon):
         action.triggered.connect(slot)
         self._menu.addAction(action)
         return action
-
-    def _add_source_menu(self, result: CheckResult) -> None:
-        submenu = self._menu.addMenu(f"{result.source} ({len(result.updates)})")
-        for update in result.updates[:_MAX_MENU_PACKAGES]:
-            branch = f" ({update.branch})" if update.branch else ""
-            submenu.addAction(
-                f"{update.name}{branch}",
-                self._package_opener(update.name, result.source),
-            )
-        hidden = len(result.updates) - _MAX_MENU_PACKAGES
-        if hidden > 0:
-            more = submenu.addAction(f"…and {hidden} more")
-            more.setEnabled(False)
-
-    def _package_opener(self, name: str, source: str) -> Callable[[], None]:
-        def _open() -> None:
-            open_url(upstream_url(name, source))
-
-        return _open
 
     def _add_news_menu(self) -> None:
         label = "Arch news"
@@ -587,6 +569,7 @@ class Tray(QSystemTrayIcon):
 
     def _update_status_surfaces(self) -> None:
         self._action_open_run.setVisible(self._active_run() is not None)
+        self._sync_snooze_rows()
         self._update_status_action()
         self._update_tooltip()
 

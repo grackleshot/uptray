@@ -136,7 +136,7 @@ def _snooze_labels(tray: Tray) -> list[str]:
 def test_snooze_submenu_uses_real_plurals_and_lists_the_setting_once(tray: Tray) -> None:
     """The configured duration is offered once, in the same words as its neighbours."""
     # The fixture sets snooze_hours = 1, which is also the fixed first entry.
-    assert _snooze_labels(tray) == ["Snooze 1 hour", "Snooze until tomorrow", "Cancel snooze"]
+    assert _snooze_labels(tray) == ["Snooze 1 hour", "Snooze until tomorrow"]
 
     tray._cfg.tray.snooze_hours = 4
     tray._build_menu()
@@ -145,8 +145,77 @@ def test_snooze_submenu_uses_real_plurals_and_lists_the_setting_once(tray: Tray)
         "Snooze 1 hour",
         "Snooze 4 hours",
         "Snooze until tomorrow",
-        "Cancel snooze",
     ]
+
+
+def _menu_rows(tray: Tray) -> list[str]:
+    menu = tray.contextMenu()
+    return [action.text() for action in menu.actions() if action.text() and action.isVisible()]
+
+
+def test_snoozed_tray_offers_cancel_in_place_of_snooze(
+    tray: Tray, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The Snooze row means the opposite while a snooze is on, and Check now says its price."""
+    monkeypatch.setattr(tray, "_start_check", lambda **_kwargs: False)
+    assert "Cancel snooze" not in _menu_rows(tray)
+    assert "Check now" in _menu_rows(tray)
+
+    tray._snooze(2)
+
+    rows = _menu_rows(tray)
+    assert "Snooze" not in rows
+    assert "Cancel snooze" in rows
+    assert "Check now (ends snooze)" in rows
+
+    tray._action_cancel_snooze.trigger()
+
+    assert tray._snooze_until is None
+    rows = _menu_rows(tray)
+    assert "Snooze" in rows and "Cancel snooze" not in rows
+    assert "Check now" in rows
+
+
+def test_tray_menu_rows_keep_their_places(
+    tray: Tray, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Whatever a check found, the rows are the same and in the same order."""
+    from uptray.core.arch_news import NewsItem
+
+    monkeypatch.setattr("uptray.gui.tray.send_notification", lambda *_a, **_kw: None)
+    monkeypatch.setattr("uptray.gui.tray.maintenance_summary", lambda: [])
+    before = _menu_rows(tray)
+    found = [
+        CheckResult(
+            source="pacman",
+            updates=[Update("linux", "1", "2", "pacman"), Update("mesa", "1", "2", "pacman")],
+        ),
+        CheckResult(source="flatpak", updates=[Update("app", "1", "2", "flatpak")]),
+    ]
+
+    tray._on_check_done(
+        found,
+        news=[NewsItem("Title", "https://archlinux.org/news/x", datetime.now().astimezone())],
+    )
+
+    after = _menu_rows(tray)
+    assert before == [
+        "Idle",
+        "Check now",
+        "View updates",
+        "Update now",
+        "Update in terminal",
+        "Preview updates",
+        "Update history…",
+        "Maintenance…",
+        "Settings…",
+        "Snooze",
+        "Quit",
+    ]
+    # Only the status text changes, plus one row for the news once there is some.
+    assert after == after[:1] + before[1:6] + ["Arch news"] + before[6:]
+    assert after[0].startswith("3 updates available")
+    assert not any(row.startswith(("pacman (", "flatpak (")) for row in after)
 
 
 def test_snooze_logic_updates_status_and_timer(tray: Tray) -> None:

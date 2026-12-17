@@ -34,7 +34,7 @@ existing topgrade setup when you choose to update.
 - **Background runs** continue when you close the window. Choose **Open current run** in the tray to return to it. The tray shows when a run needs an answer and verifies the available updates after the run ends.
 - **Source-specific updates** are available from the button below the package list or a source’s context menu. Select a source or package to see the action. Pacman and AUR share the system step. The action passes `--only STEP` to Topgrade, which also honors steps in your configured `misc.only` list.
 - **Topgrade integration**: respects your `topgrade.toml` (including `misc.disable`, `misc.only`, and `topgrade.d/` drop-ins), launches in your preferred terminal
-- **Package navigation**: double-click a package in the dialog or click it in the tray menu to open its upstream page
+- **Package navigation**: double-click a package in the updates dialog to open its upstream page. The tray menu keeps the same rows in the same places whatever the check found; while a snooze is on, its Snooze row becomes **Cancel snooze**
 - **Settings dialog**: edit interval (in minutes), sources including firmware and reboot, quiet hours, terminals, icons, and the autostart toggle without touching TOML; Restore Defaults resets the form
 - **Colorblind-safe icon palette** (`tray.icon_style = "colorblind"`) plus a dedicated reboot-required icon
 - **Single instance**: a second tray launch exits instead of duplicating notifications
