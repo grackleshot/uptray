@@ -171,6 +171,31 @@ def test_cli_rejects_unknown_source(monkeypatch) -> None:
         cli.main(["--list", "--enable-source", "nonexistent"])
 
 
+def test_cli_names_every_unknown_source(monkeypatch, capsys) -> None:  # noqa: ANN001
+    monkeypatch.setattr(cli, "setup_logging", lambda **_kwargs: None)
+    monkeypatch.setattr(cli, "load_config", lambda: Config())
+
+    with pytest.raises(SystemExit, match="2"):
+        cli.main(["--list", "--enable-source", "nope", "--disable-source", "nada"])
+
+    assert "2 unknown sources: nada, nope" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    ("names", "expected"), [(["pkg"], "1 update"), (["a", "b"], "2 updates")]
+)
+def test_list_and_check_pluralise_the_total(monkeypatch, capsys, names, expected) -> None:  # noqa: ANN001
+    updates = [Update(name, "1", "2", "pacman") for name in names]
+    monkeypatch.setattr(cli, "check_all", lambda _cfg: [CheckResult("pacman", updates)])
+    cfg = Config()
+    cfg.notifications.enabled = False
+
+    assert cli.cmd_list(cfg) == 0
+    assert f"Total: {expected}" in capsys.readouterr().out
+    assert cli.cmd_check(cfg) == 1
+    assert f"{expected} available." in capsys.readouterr().out
+
+
 def test_cli_rejects_conflicting_sound_flags(monkeypatch) -> None:
     monkeypatch.setattr(cli, "setup_logging", lambda **_kwargs: None)
 

@@ -53,7 +53,7 @@ def test_run_window_mode_toggle_switches_stack(qapp, tmp_path, monkeypatch) -> N
     window.close()
 
 
-def test_run_window_failed_run_enables_diagnose_default(
+def test_failed_run_makes_try_again_the_default_and_offers_diagnose(
     qapp,
     qtbot,
     tmp_path,
@@ -64,12 +64,79 @@ def test_run_window_failed_run_enables_diagnose_default(
         Config(run_mode="simple"),
         command=_fake_command(tmp_path, fail=True),
     )
+    assert window._btn_diagnose.isHidden()  # nothing has failed yet
     window.show()
     qtbot.waitUntil(lambda: window._returncode is not None, timeout=5000)
     assert window._returncode not in (None, 0)
-    assert window._btn_diagnose.isDefault()
+    assert window._btn_try_again.isDefault()
+    assert not window._btn_diagnose.isDefault()
+    assert not window._btn_diagnose.isHidden()
     window._toggle_diagnose()
     assert not window._diagnose.isHidden()
+    window.close()
+
+
+def test_successful_and_cancelled_runs_do_not_offer_diagnose(
+    qapp, qtbot, tmp_path, monkeypatch  # noqa: ANN001
+) -> None:
+    from PySide6.QtWidgets import QMessageBox
+
+    window = RunWindow(
+        Config(run_mode="simple"),
+        command=_slow_command(tmp_path),
+        runs_dir=tmp_path / "runs",
+    )
+    monkeypatch.setattr(QMessageBox, "question", lambda *_a, **_k: QMessageBox.StandardButton.Yes)
+    window.show()
+    assert window._btn_diagnose.isHidden()
+    qtbot.waitUntil(lambda: window._current_step == "Slow", timeout=5000)
+    window._cancel()
+    qtbot.waitUntil(lambda: window._returncode is not None)
+    assert window._btn_diagnose.isHidden()
+    window.shutdown()
+
+    done = RunWindow(
+        Config(run_mode="simple"), command=_fake_command(tmp_path), runs_dir=tmp_path / "runs"
+    )
+    qtbot.waitUntil(lambda: done._returncode is not None, timeout=5000)
+    assert done._returncode == 0
+    assert done._btn_diagnose.isHidden()
+    assert done._btn_cancel.isDefault()
+    done.close()
+
+
+def test_open_diagnose_drawer_keeps_its_toggle_until_closed(
+    qapp, qtbot, tmp_path, monkeypatch  # noqa: ANN001
+) -> None:
+    window = RunWindow(
+        Config(run_mode="simple"),
+        command=_fake_command(tmp_path, fail=True),
+        runs_dir=tmp_path / "runs",
+    )
+    window.show()
+    qtbot.waitUntil(lambda: window._returncode is not None, timeout=5000)
+    window._toggle_diagnose()
+    assert not window._diagnose.isHidden()
+    # Retrying replaces the failure, but the open drawer must stay closable.
+    monkeypatch.setattr(window, "_start", lambda: None)
+    window._try_again()
+
+    assert not window._btn_diagnose.isHidden()
+    window._toggle_diagnose()
+    assert window._diagnose.isHidden()
+    assert window._btn_diagnose.isHidden()
+    window.shutdown()
+
+
+def test_diagnose_drawer_says_what_leaves_the_machine(qapp, tmp_path) -> None:  # noqa: ANN001
+    from PySide6.QtWidgets import QLabel
+
+    window = RunWindow(
+        Config(run_mode="simple"), command=_fake_command(tmp_path), runs_dir=tmp_path / "runs"
+    )
+    text = " ".join(label.text() for label in window._diagnose.findChildren(QLabel))
+
+    assert "sends what it reads to its provider" in text
     window.close()
 
 
@@ -451,9 +518,12 @@ def test_operation_progress_resets_between_steps(qapp, tmp_path, monkeypatch) ->
     updates: list[float | None] = []
     monkeypatch.setattr(window._task_progress, "update", updates.append)
     window._apply_step(StepEvent("System update", "running", latest_line="integrity 43%"))
+    assert window._progress.maximum() == 0  # one sample is not yet a trend
+    assert updates[-1] is None
+    window._apply_step(StepEvent("System update", "running", latest_line="integrity 61%"))
     assert window._progress.maximum() == 100
-    assert window._progress.value() == 43
-    assert updates[-1] == 0.43
+    assert window._progress.value() == 61
+    assert updates[-1] == 0.61
     window._apply_step(StepEvent("Flatpak", "running", latest_line="Starting…"))
     assert window._progress.maximum() == 0
     assert updates[-1] is None
@@ -475,11 +545,49 @@ def test_carriage_return_stream_updates_both_progress_indicators(
     state = _ParserState()
     for event in parse_topgrade_chunk(state, "── System update ──\n"):
         window._on_session_event(event)
-    for percent in (10, 50, 100):
+    for percent in (10, 50, 80, 100):
         for event in parse_topgrade_chunk(state, f"\rchecking integrity {percent}%"):
             window._on_session_event(event)
-        assert window._progress.value() == percent
-        assert updates[-1] == percent / 100
+        if percent in (10, 100):
+            # The first sample and a finished operation are not progress.
+            assert window._progress.maximum() == 0
+            assert updates[-1] is None
+        else:
+            assert window._progress.value() == percent
+            assert updates[-1] == percent / 100
+    window.close()
+
+
+def test_progress_ignores_finished_files_and_stray_figures(
+    qapp, tmp_path, monkeypatch  # noqa: ANN001
+) -> None:
+    """One "100%" per downloaded file must not read as a finished update."""
+    from uptray.core.topgrade_session import StepEvent
+
+    window = RunWindow(Config(), command=_fake_command(tmp_path))
+    updates: list[float | None] = []
+    monkeypatch.setattr(window._task_progress, "update", updates.append)
+
+    def feed(line: str, expected: int | None) -> None:
+        window._apply_step(StepEvent("System update", "running", latest_line=line))
+        if expected is None:
+            assert window._progress.maximum() == 0  # busy
+            assert updates[-1] is None
+        else:
+            assert window._progress.value() == expected
+            assert updates[-1] == expected / 100
+
+    # pacman's repo sync ends every line with 100%.
+    feed("core   156.2 KiB   284 KiB/s 00:01 [######################] 100%", None)
+    feed("extra 1846.9 KiB   12.3 MiB/s 00:01 [######################] 100%", None)
+    feed("Packages (14) Upgrade, (2) New", None)
+    # A real indicator climbs; a drop means the next file started over.
+    feed("linux 134.2 MiB  12.30 MiB/s 00:11 [##################-----]  73%", None)
+    feed("linux 176.9 MiB  12.30 MiB/s 00:06 [###########################]  91%", 91)
+    feed("mesa   3.1 MiB  12.30 MiB/s 00:01 [####----------------------]  17%", None)
+    feed("mesa   4.9 MiB  12.30 MiB/s 00:01 [########------------------]  31%", 31)
+    # A figure inside a sentence is not a progress indicator.
+    feed("build is using 88% of its disk quota", None)
     window.close()
 
 

@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any
 
 from uptray.core.checkers.facade import total_updates
 from uptray.core.logging import get_logger
+from uptray.core.text import count
 
 if TYPE_CHECKING:
     from uptray.core.models import CheckResult
@@ -392,7 +393,7 @@ def send_notification(
     if total == 0:
         return None
 
-    notification_summary = summary or f"{total} update(s) available"
+    notification_summary = summary or f"{count(total, 'update')} available"
     notification_body = body or format_source_counts(results)
 
     owns_client = client is None

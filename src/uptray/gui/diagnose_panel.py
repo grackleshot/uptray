@@ -84,6 +84,14 @@ class DiagnosePanel(QFrame):
             open_term.clicked.connect(self._open_agent_external)
             picker.addWidget(open_term)
         diag_layout.addLayout(picker)
+        # Said here, at the point of action, not only in the README's privacy note.
+        notice = QLabel(
+            "Starting a session gives the agent this run's transcript. "
+            "The agent sends what it reads to its provider."
+        )
+        notice.setWordWrap(True)
+        notice.setStyleSheet(f"color: {tokens['muted']};")
+        diag_layout.addWidget(notice)
         self._agent_term = TerminalWidget()
         self._agent_term.input_ready.connect(self._agent_write)
         self._agent_term.set_resize_handler(self._on_agent_resize)

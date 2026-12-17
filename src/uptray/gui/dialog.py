@@ -38,6 +38,7 @@ from uptray.core.checkers import has_package_sources
 from uptray.core.links import upstream_url
 from uptray.core.run_history import RunSummary, list_runs
 from uptray.core.run_metadata import describe_run_scope
+from uptray.core.text import count, time_ago
 from uptray.core.topgrade_config import ONLY_STEP_FOR_SOURCE
 from uptray.core.topgrade_session import default_runs_dir, strip_ansi
 from uptray.gui.icons import ICON_MD, ICON_SM, status_pixmap
@@ -51,6 +52,7 @@ from uptray.gui.style import (
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+    from datetime import datetime
     from pathlib import Path
 
     from uptray.core.history import UpgradeSession
@@ -137,7 +139,7 @@ def _monospace() -> str:
 def _updates_title(total: int, results: list[CheckResult]) -> str:
     """Headline for the updates dialog, which also opens for errors or a reboot."""
     if total:
-        return f"{total} update{'s' if total != 1 else ''} available"
+        return f"{count(total, 'update')} available"
     if any(r.error is not None for r in results):
         return "Some sources couldn't be checked"
     if not has_package_sources(results):
@@ -145,10 +147,23 @@ def _updates_title(total: int, results: list[CheckResult]) -> str:
     return "No updates available"
 
 
+def _failed_checks(failed: list[CheckResult]) -> tuple[str, str]:
+    """Title and detail for the banner about sources that could not be checked."""
+    title = f"{count(len(failed), 'source')} couldn't be checked"
+    names = ", ".join(result.source for result in failed)
+    return title, f"Updates from {names} may be missing."
+
+
 class UpdatesDialog(QDialog):
     """Dialog showing available updates grouped by source in a tree."""
 
-    def __init__(self, results: list[CheckResult], parent: QDialog | None = None) -> None:
+    def __init__(
+        self,
+        results: list[CheckResult],
+        parent: QDialog | None = None,
+        *,
+        checked_at: datetime | None = None,
+    ) -> None:
         super().__init__(parent)
         apply_theme(self)
         self.setWindowTitle(f"{APP_NAME} — Available Updates")
@@ -158,6 +173,8 @@ class UpdatesDialog(QDialog):
         self._on_run: Callable[[], None] | None = None
         self._on_preview: Callable[[], None] | None = None
         self._on_run_only: Callable[[list[str]], None] | None = None
+        self._on_check: Callable[[], None] | None = None
+        self._on_settings: Callable[[], None] | None = None
         self._source_of_header: dict[QTreeWidgetItem, str] = {}
 
         layout = QVBoxLayout(self)
@@ -165,9 +182,15 @@ class UpdatesDialog(QDialog):
         layout.setSpacing(12)
 
         total = sum(len(r.updates) for r in self._results)
-        counts = [f"{r.source} {len(r.updates)}" for r in self._results if r.updates]
-        layout.addWidget(_make_header(_updates_title(total, results), " · ".join(counts)))
+        failed = [r for r in results if r.error is not None]
+        subtitle = [f"{r.source} {len(r.updates)}" for r in self._results if r.updates]
+        if checked_at is not None:
+            subtitle.append(f"checked {time_ago(checked_at)}")
+        layout.addWidget(_make_header(_updates_title(total, results), " · ".join(subtitle)))
 
+        if failed and total:
+            # With no updates the title already says it; the rows below explain.
+            layout.addWidget(_banner(*_failed_checks(failed), kind="warning"))
         if self._reboot_pending:
             layout.addWidget(
                 _banner(
@@ -240,24 +263,35 @@ class UpdatesDialog(QDialog):
         self._sync_source_action()
         source_row.addWidget(self._btn_source)
         source_row.addStretch()
-        btn_copy = QPushButton("Copy List")
+        btn_copy = QPushButton("Copy list")
         btn_copy.setToolTip("Copy the full update list as plain text")
         btn_copy.clicked.connect(self._copy_list)
         source_row.addWidget(btn_copy)
         layout.addLayout(source_row)
 
         btn_row = QHBoxLayout()
-        btn_preview = QPushButton("Preview (Dry Run)")
-        btn_preview.clicked.connect(self._preview)
-        btn_upgrade = QPushButton("Update Now")
-        btn_upgrade.setToolTip("Run topgrade to bring everything up to date")
-        set_primary(btn_upgrade)
-        btn_upgrade.clicked.connect(self._run_topgrade)
+        btn_row.addStretch()
+        if total == 0 and failed:
+            # Nothing to update: offer the ways forward instead of Update now.
+            self._btn_settings = QPushButton("Settings…")
+            self._btn_settings.clicked.connect(self._open_settings)
+            btn_row.addWidget(self._btn_settings)
+            self._btn_check = QPushButton("Check again")
+            self._btn_check.setToolTip("Look for updates again now")
+            set_primary(self._btn_check)
+            self._btn_check.clicked.connect(self._check_again)
+            btn_row.addWidget(self._btn_check)
+        else:
+            btn_preview = QPushButton("Preview updates")
+            btn_preview.clicked.connect(self._preview)
+            btn_row.addWidget(btn_preview)
+            btn_upgrade = QPushButton("Update now")
+            btn_upgrade.setToolTip("Run topgrade to bring everything up to date")
+            set_primary(btn_upgrade)
+            btn_upgrade.clicked.connect(self._run_topgrade)
+            btn_row.addWidget(btn_upgrade)
         btn_close = QPushButton("Close")
         btn_close.clicked.connect(self.close)
-        btn_row.addStretch()
-        btn_row.addWidget(btn_preview)
-        btn_row.addWidget(btn_upgrade)
         btn_row.addWidget(btn_close)
         layout.addLayout(btn_row)
         restore_window_state(self, "updates_dialog")
@@ -267,17 +301,25 @@ class UpdatesDialog(QDialog):
         super().done(result)
 
     def set_on_run(self, callback: Callable[[], None]) -> None:
-        """Set the callback for the Update Now button."""
+        """Set the callback for the Update now button."""
         self._on_run = callback
 
     def set_on_preview(self, callback: Callable[[], None]) -> None:
-        """Set the callback for the Preview (Dry Run) button."""
+        """Set the callback for the Preview updates button."""
         self._on_preview = callback
 
     def set_on_run_only(self, callback: Callable[[list[str]], None]) -> None:
         """Set the callback for "Update only this source" (receives topgrade args)."""
         self._on_run_only = callback
         self._sync_source_action()
+
+    def set_on_check(self, callback: Callable[[], None]) -> None:
+        """Set the callback for the Check again button."""
+        self._on_check = callback
+
+    def set_on_settings(self, callback: Callable[[], None]) -> None:
+        """Set the callback for the Settings button."""
+        self._on_settings = callback
 
     def keyPressEvent(self, event: QKeyEvent) -> None:  # noqa: N802
         # QDialog otherwise forwards Return from a line edit to its default button.
@@ -380,6 +422,16 @@ class UpdatesDialog(QDialog):
     def _run_topgrade(self) -> None:
         if self._on_run:
             self._on_run()
+        self.close()
+
+    def _check_again(self) -> None:
+        if self._on_check:
+            self._on_check()
+        self.close()
+
+    def _open_settings(self) -> None:
+        if self._on_settings:
+            self._on_settings()
         self.close()
 
 
@@ -563,7 +615,7 @@ class HistoryDialog(QDialog):
         layout.setSpacing(12)
         layout.addWidget(
             _make_header(
-                "Update History",
+                "Update history",
                 "Past updates: pacman’s log and your in-app runs",
             )
         )

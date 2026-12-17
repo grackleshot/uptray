@@ -31,9 +31,10 @@ from uptray.gui.style import apply_theme, colors, set_primary
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
-CLICK_ACTIONS = {"default": "Default (show updates)",
-                 "show_updates": "Show updates dialog",
-                 "run_topgrade": "Run topgrade"}
+# Same verbs as the tray menu ("View updates", "Update now").
+CLICK_ACTIONS = {"default": "Default (view updates)",
+                 "show_updates": "View updates dialog",
+                 "run_topgrade": "Update now"}
 ICON_STYLES = {"default": "Default", "colorblind": "Colorblind-safe"}
 RUN_MODES = {"simple": "Simple", "verbose": "Verbose"}
 

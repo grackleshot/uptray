@@ -68,6 +68,17 @@ def test_settings_edits_apply(qapp) -> None:  # noqa: ANN001
     assert edited.tray.click_action == "show_updates"
 
 
+def test_click_action_choices_use_the_tray_menu_vocabulary(qapp) -> None:  # noqa: ANN001
+    """The combobox names each behaviour the way the tray menu does."""
+    dialog = SettingsDialog(_sample_config())
+    box = dialog._click_action
+    choices = {box.itemData(i): box.itemText(i) for i in range(box.count())}
+
+    assert choices["run_topgrade"] == "Update now"
+    assert choices["show_updates"].startswith("View updates")
+    assert len(set(choices.values())) == len(choices)  # no two rows read alike
+
+
 def test_all_builtin_sources_have_checkboxes(qapp) -> None:  # noqa: ANN001
     dialog = SettingsDialog(_sample_config())
 

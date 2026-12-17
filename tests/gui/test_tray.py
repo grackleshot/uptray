@@ -46,11 +46,36 @@ def test_tray_initialization(tray: Tray) -> None:
     assert tray.contextMenu() is not None
     action_labels = [action.text() for action in tray.contextMenu().actions()]
     assert "Idle" in action_labels
-    assert "Check Now" in action_labels
-    assert "View Updates" in action_labels
-    assert "Run Topgrade" in action_labels
-    assert "Run in Terminal" in action_labels
+    assert "Check now" in action_labels
+    assert "View updates" in action_labels
+    assert "Update now" in action_labels
+    assert "Update in terminal" in action_labels
     assert "Quit" in action_labels
+
+
+def _snooze_labels(tray: Tray) -> list[str]:
+    for action in tray.contextMenu().actions():
+        if action.text() == "Snooze":
+            menu = action.menu()
+            assert menu is not None
+            return [entry.text() for entry in menu.actions()]
+    raise AssertionError("the tray menu has no Snooze submenu")
+
+
+def test_snooze_submenu_uses_real_plurals_and_lists_the_setting_once(tray: Tray) -> None:
+    """The configured duration is offered once, in the same words as its neighbours."""
+    # The fixture sets snooze_hours = 1, which is also the fixed first entry.
+    assert _snooze_labels(tray) == ["Snooze 1 hour", "Snooze until tomorrow", "Cancel snooze"]
+
+    tray._cfg.tray.snooze_hours = 4
+    tray._build_menu()
+
+    assert _snooze_labels(tray) == [
+        "Snooze 1 hour",
+        "Snooze 4 hours",
+        "Snooze until tomorrow",
+        "Cancel snooze",
+    ]
 
 
 def test_snooze_logic_updates_status_and_timer(tray: Tray) -> None:
@@ -115,12 +140,12 @@ def test_partial_check_failure_is_visible_in_status_and_tooltip(
 
     tray._on_check_done(results)
 
-    assert tray._action_status.text().startswith("1 update(s) available; 1 source(s) failed")
-    assert "1 source check(s) failed" in tray.toolTip()
+    assert tray._action_status.text().startswith("1 update available; 1 source failed")
+    assert "1 source check failed" in tray.toolTip()
     assert [label for _, label in sent_notifications[0]["actions"]] == [
-        "Run Topgrade",
+        "View updates",
+        "Update now",
         "Snooze",
-        "Dismiss",
     ]
 
 
@@ -131,12 +156,13 @@ def test_notification_actions_dispatch_to_tray_commands(
     called: list[str] = []
     monkeypatch.setattr(tray, "_run_topgrade", lambda: called.append("run"))
     monkeypatch.setattr(tray, "_snooze", lambda hours: called.append(f"snooze:{hours}"))
+    monkeypatch.setattr(tray, "_show_updates", lambda: called.append("view"))
 
+    tray._on_notification_action("view_updates")
     tray._on_notification_action("run_topgrade")
     tray._on_notification_action("snooze")
-    tray._on_notification_action("dismiss")
 
-    assert called == ["run", "snooze:1"]
+    assert called == ["view", "run", "snooze:1"]
 
 
 def test_reboot_sends_critical_notification_once(
@@ -361,7 +387,7 @@ def test_deferred_alert_uses_current_results(
     tray._on_check_done(results)
 
     if current_total:
-        assert notifications == [(results, "2 update(s) currently available\n  flatpak: 2")]
+        assert notifications == [(results, "2 updates currently available\n  flatpak: 2")]
     else:
         assert notifications == []
         assert "System is up to date" in tray.toolTip()
@@ -397,7 +423,7 @@ def test_news_menu_and_mark_read(
 
     assert tray._news_new_count == 1
     menu_labels = [action.text() for action in tray.contextMenu().actions()]
-    assert "Arch News (1 new)" in menu_labels
+    assert "Arch news (1 new)" in menu_labels
 
 
 def test_pacman_db_change_triggers_debounced_check(
@@ -827,11 +853,13 @@ def test_default_left_click_shows_updates(tray: Tray, monkeypatch: pytest.Monkey
 
 
 def test_show_updates_opens_dialog_on_errors(tray: Tray, monkeypatch: pytest.MonkeyPatch) -> None:
-    opened: list[object] = []
+    """The dialog learns when the list was checked and how to recover from errors."""
+    opened: list[tuple[object, object]] = []
+    callbacks: dict[str, Callable[[], None]] = {}
 
     class FakeDialog:
-        def __init__(self, results: object) -> None:
-            opened.append(results)
+        def __init__(self, results: object, *, checked_at: object) -> None:
+            opened.append((results, checked_at))
 
         def set_on_run(self, _cb: object) -> None: ...
 
@@ -839,15 +867,28 @@ def test_show_updates_opens_dialog_on_errors(tray: Tray, monkeypatch: pytest.Mon
 
         def set_on_run_only(self, _cb: object) -> None: ...
 
+        def set_on_check(self, cb: Callable[[], None]) -> None:
+            callbacks["check"] = cb
+
+        def set_on_settings(self, cb: Callable[[], None]) -> None:
+            callbacks["settings"] = cb
+
         def exec(self) -> int:
             return 0
 
+    fired: list[str] = []
     monkeypatch.setattr("uptray.gui.tray.UpdatesDialog", FakeDialog)
+    monkeypatch.setattr(tray, "_check_now", lambda: fired.append("check"))
+    monkeypatch.setattr(tray, "_open_settings", lambda: fired.append("settings"))
     tray._results = [CheckResult(source="pacman", error="boom")]
+    tray._last_check = datetime.now().astimezone() - timedelta(minutes=4)
 
     tray._show_updates()
 
-    assert len(opened) == 1
+    assert opened == [(tray._results, tray._last_check)]
+    callbacks["check"]()
+    callbacks["settings"]()
+    assert fired == ["check", "settings"]
 
 
 def test_shutdown_waits_a_bounded_time_for_a_running_check(tray: Tray) -> None:
@@ -887,8 +928,7 @@ def test_preview_while_an_update_is_running_uses_a_tray_hint(tray: Tray) -> None
     tray._preview_topgrade()
 
     assert shown == ["show"]
-    assert messages and "preview" in str(messages[0])
-    assert "update" in str(messages[0])
+    assert "An update is already running, so this preview was not started." in str(messages[0])
 
     messages.clear()
     shown.clear()
@@ -897,6 +937,10 @@ def test_preview_while_an_update_is_running_uses_a_tray_hint(tray: Tray) -> None
 
     assert shown == ["show"]
     assert messages == []
+
+    tray._run_topgrade()
+
+    assert "A preview is already running, so this update was not started." in str(messages[-1])
     tray._run_window = None
 
 
@@ -998,7 +1042,7 @@ def test_run_completion_supersedes_queued_check_results(
         assert tray._check_thread is stale
         assert tray._action_status.text() == "Verifying updates…"
         assert "Verifying updates" in tray.toolTip()
-        assert "update(s) available" not in tray.toolTip()
+        assert "available" not in tray.toolTip()
         assert "pacman (1)" not in [action.text() for action in tray.contextMenu().actions()]
         assert tray.icon().cacheKey() == tray._icon_cache.checking().cacheKey()
     finally:

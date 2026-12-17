@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from uptray.core.logging import get_logger
+from uptray.core.text import count
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -103,7 +104,7 @@ def maintenance_summary(
         findings.append(
             MaintenanceFinding(
                 kind=KIND_ORPHANS,
-                summary=f"{len(orphans)} orphan package(s) installed",
+                summary=f"{count(len(orphans), 'orphan package')} installed",
                 detail=orphans[:20],
             )
         )
@@ -114,7 +115,7 @@ def maintenance_summary(
         findings.append(
             MaintenanceFinding(
                 kind=KIND_PACNEW,
-                summary=f"{len(config_files)} unmerged .pacnew/.pacsave file(s)",
+                summary=count(len(config_files), "unmerged .pacnew/.pacsave file"),
                 detail=config_files[:20],
             )
         )

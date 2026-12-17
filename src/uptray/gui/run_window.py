@@ -179,6 +179,13 @@ class RunWindow(QMainWindow):
         self._terminal_size = (24, 80)
         self._steps_requested: bool | None = None
         self._spin_frame = 0
+        # Percentages reported by the running step (see _track_percentage).
+        self._percent_step: str | None = None
+        self._percent_prev = 0
+        self._percent_run = 0
+        self._percent_value: int | None = None
+        # Diagnose is offered only after a run has failed.
+        self._diagnosable = False
 
         self.setWindowTitle(title or "Uptray — Run")
         self.setMinimumSize(640, 480)
@@ -256,7 +263,10 @@ class RunWindow(QMainWindow):
         self._btn_review.clicked.connect(self._review_log)
         toolbar.addWidget(self._btn_review)
         self._btn_diagnose = QPushButton("Diagnose")
+        self._btn_diagnose.setToolTip("Start an AI agent on the failed run's transcript")
         self._btn_diagnose.clicked.connect(self._toggle_diagnose)
+        # Hidden until a run has failed (see _refresh_diagnose_visibility).
+        self._btn_diagnose.hide()
         toolbar.addWidget(self._btn_diagnose)
 
         self._mode_simple = QPushButton("Simple")
@@ -393,8 +403,8 @@ class RunWindow(QMainWindow):
         self._btn_try_again.clicked.connect(self._try_again)
         self._btn_try_again.hide()
         footer.addWidget(self._btn_try_again)
-        self._btn_run_real = QPushButton("Run for real")
-        self._btn_run_real.setToolTip("Run the update with this scope")
+        self._btn_run_real = QPushButton("Update now")
+        self._btn_run_real.setToolTip("Apply the updates this preview listed")
         self._btn_run_real.clicked.connect(self._run_for_real)
         self._btn_run_real.hide()
         set_primary(self._btn_run_real)
@@ -537,7 +547,7 @@ class RunWindow(QMainWindow):
         self._transcript_incomplete = False
         self._warning_label.hide()
         self._subtitle_label.setToolTip("")
-        self._btn_diagnose.setDefault(False)
+        self._btn_try_again.setDefault(False)
         self._btn_cancel.setDefault(False)
         self._btn_cancel.setText(self._stop_text)
         set_danger(self._btn_cancel)
@@ -548,6 +558,11 @@ class RunWindow(QMainWindow):
         self._log_path = None
         self._failed_step = None
         self._current_step = None
+        self._percent_step = None
+        self._percent_run = 0
+        self._percent_value = None
+        self._diagnosable = False
+        self._refresh_diagnose_visibility()
         self._steps.clear()
         self._step_order.clear()
         self._step_items.clear()
@@ -608,6 +623,30 @@ class RunWindow(QMainWindow):
                 detail += f" · no output for {_format_elapsed(silent)}"
         self._set_state("running", title, detail, status=status)
 
+    def _track_percentage(self, event: StepEvent) -> None:
+        """Follow the running step's percentages so the bar only shows real progress.
+
+        Every output line of a running step arrives here. A percentage counts
+        only at the end of its line, where progress indicators put it, and it
+        drives the bar once two in a row have not gone down: a real indicator
+        redraws, a stray figure inside a sentence does not. It is never shown
+        at 100: one finished file says nothing about what is left, and the
+        longest steps print one per downloaded file.
+        """
+        if event.status != "running":
+            return
+        line = event.latest_line.strip()
+        matches = list(_PERCENTAGE.finditer(line))
+        if not matches or matches[-1].end() != len(line):
+            self._percent_value = None
+            return
+        value = int(matches[-1].group(1))
+        if event.name != self._percent_step or value < self._percent_prev:
+            self._percent_step, self._percent_run = event.name, 0
+        self._percent_prev = value
+        self._percent_run += 1
+        self._percent_value = value if self._percent_run >= 2 and value < 100 else None
+
     def _refresh_progress(self) -> None:
         """Show current-operation percentages and pause progress while blocked."""
         if not self.is_active:
@@ -617,13 +656,11 @@ class RunWindow(QMainWindow):
             self._task_progress.update(None)
             return
         self._progress.show()
-        step = self._steps.get(self._current_step or "")
-        match = _PERCENTAGE.search(step.latest_line) if step else None
-        if match is None:
+        percentage = self._percent_value if self._percent_step == self._current_step else None
+        if percentage is None:
             self._progress.setRange(0, 0)
             self._task_progress.update(None)
         else:
-            percentage = int(match.group(1))
             self._progress.setRange(0, 100)
             self._progress.setValue(percentage)
             self._task_progress.update(percentage / 100)
@@ -655,6 +692,7 @@ class RunWindow(QMainWindow):
             return
         # Parsed lines, rather than terminal redraws, indicate progress.
         self._last_output = time.monotonic()
+        self._track_percentage(event)
         prior = self._steps.get(event.name)
         if prior is None:
             self._step_order.append(event.name)
@@ -1041,7 +1079,10 @@ class RunWindow(QMainWindow):
             self._set_state("failed", f"{run_name} failed", summary)
             self._subtitle_label.setToolTip(self._failure_reason(full=True) or "")
             self._btn_try_again.show()
-            self._btn_diagnose.setDefault(True)
+            # One default for keyboard and mouse alike; Diagnose stays secondary.
+            self._btn_try_again.setDefault(True)
+            self._diagnosable = True
+            self._refresh_diagnose_visibility()
             notice = f"{run_name} failed"
         self._notify_if_unseen(notice, f"{summary}\n{self._scope}")
         self._emit_finished(event.returncode)
@@ -1089,12 +1130,17 @@ class RunWindow(QMainWindow):
             save_window_state(None, "run_window/diagnose", self._splitter)
             self._diagnose.hide()
             self._splitter.setSizes([1000, 0])
+            self._refresh_diagnose_visibility()
             return
         self._diagnose.show()
         if restore_window_state(None, "run_window/diagnose", self._splitter):
             return
         total = max(1, sum(self._splitter.sizes()) or self._splitter.height())
         self._splitter.setSizes([int(total * 0.62), int(total * 0.38)])
+
+    def _refresh_diagnose_visibility(self) -> None:
+        """Offer Diagnose after a failed run, or while its drawer is open to close it."""
+        self._btn_diagnose.setVisible(self._diagnosable or not self._diagnose.isHidden())
 
     def shutdown(self) -> None:
         """Stop any running session and close for real (used on app quit)."""

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from datetime import datetime, timezone
 
 import pytest
@@ -16,7 +17,7 @@ pytest.importorskip("PySide6")
 from PySide6.QtCore import Qt  # noqa: E402
 from PySide6.QtGui import QKeySequence, QShortcut  # noqa: E402
 from PySide6.QtTest import QTest  # noqa: E402
-from PySide6.QtWidgets import QTreeWidget  # noqa: E402
+from PySide6.QtWidgets import QPushButton, QTreeWidget  # noqa: E402
 
 from uptray.core.topgrade_config import ONLY_STEP_FOR_SOURCE  # noqa: E402
 from uptray.gui.dialog import (  # noqa: E402
@@ -48,6 +49,77 @@ def test_updates_dialog_groups_packages_by_source(qapp) -> None:  # noqa: ANN001
     assert package_item.text(0) == "package (stable)"
     assert package_item.text(1) == "1"
     assert package_item.text(2) == "2"
+
+
+def _labels(widget: object) -> list[str]:
+    """Every label's text as the user reads it, without rich-text markup."""
+    from PySide6.QtWidgets import QLabel
+
+    labels = widget.findChildren(QLabel)  # type: ignore[attr-defined]
+    return [re.sub(r"<[^>]+>", "", label.text()) for label in labels]
+
+
+def _buttons(dialog: UpdatesDialog) -> dict[str, QPushButton]:
+    return {button.text(): button for button in dialog.findChildren(QPushButton)}
+
+
+def test_updates_dialog_warns_about_failed_sources_above_the_list(qapp) -> None:  # noqa: ANN001
+    results = [
+        CheckResult(source="pacman", updates=[Update("package", "1", "2", "pacman")]),
+        CheckResult(source="firmware", error="fwupdmgr timed out"),
+    ]
+    dialog = UpdatesDialog(results)
+
+    texts = _labels(dialog)
+    assert "1 source couldn't be checked" in texts
+    assert "Updates from firmware may be missing." in texts
+    # The updates that were found stay the primary action.
+    buttons = _buttons(dialog)
+    assert "Update now" in buttons and "Check again" not in buttons
+
+
+def test_updates_dialog_names_every_failed_source(qapp) -> None:  # noqa: ANN001
+    dialog = UpdatesDialog(
+        [
+            CheckResult(source="pacman", updates=[Update("package", "1", "2", "pacman")]),
+            CheckResult(source="aur", error="paru failed"),
+            CheckResult(source="firmware", error="fwupdmgr timed out"),
+        ]
+    )
+
+    texts = _labels(dialog)
+    assert "2 sources couldn't be checked" in texts
+    assert "Updates from aur, firmware may be missing." in texts
+
+
+def test_updates_dialog_without_updates_offers_recovery_not_update(qapp) -> None:  # noqa: ANN001
+    dialog = UpdatesDialog([CheckResult(source="pacman", error="checkupdates: not found")])
+    calls: list[str] = []
+    dialog.set_on_check(lambda: calls.append("check"))
+    dialog.set_on_settings(lambda: calls.append("settings"))
+
+    buttons = _buttons(dialog)
+    assert {"Check again", "Settings…", "Close"} <= set(buttons)
+    assert "Update now" not in buttons and "Preview updates" not in buttons
+    dialog._btn_check.click()
+    dialog._btn_settings.click()
+    assert calls == ["check", "settings"]
+    assert not dialog.isVisible()
+
+
+def test_updates_dialog_header_says_when_the_list_was_checked(qapp, monkeypatch) -> None:  # noqa: ANN001
+    monkeypatch.setattr("uptray.gui.dialog.time_ago", lambda _when: "4 min ago")
+    checked = datetime(2026, 12, 16, 12, 0, tzinfo=timezone.utc)
+    found = [CheckResult(source="pacman", updates=[Update("p", "1", "2", "pacman")])]
+
+    with_time = UpdatesDialog(found, checked_at=checked)
+    assert "pacman 1 · checked 4 min ago" in _labels(with_time)
+
+    clean = UpdatesDialog([CheckResult("pacman")], checked_at=checked)
+    assert "checked 4 min ago" in _labels(clean)
+
+    without = UpdatesDialog(found)
+    assert not any("checked" in text for text in _labels(without))
 
 
 def test_updates_dialog_double_click_opens_upstream_url(
