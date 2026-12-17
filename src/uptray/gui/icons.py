@@ -1,6 +1,6 @@
 """Programmatic icon generation for the system tray and dialogs.
 
-Every status is encoded by shape as well as color (arrow / clock / check /
+Every status is encoded by shape as well as color (numeral / clock / check /
 cross / dash / ring / restart arrows) so tray and step states stay readable
 without relying on hue alone.
 """
@@ -11,6 +11,7 @@ from PySide6.QtCore import QPointF, QRectF, Qt
 from PySide6.QtGui import (
     QColor,
     QFont,
+    QFontMetrics,
     QIcon,
     QPainter,
     QPainterPath,
@@ -92,7 +93,7 @@ class IconCache:
         return self._tray_icon("idle")
 
     def application(self) -> QIcon:
-        """Use the installed app icon or the same update arrow without a badge."""
+        """Use the installed app icon or the plain update arrow, without a count."""
         return QIcon.fromTheme("uptray", self._tray_icon("updates"))
 
     def checking(self) -> QIcon:
@@ -112,16 +113,11 @@ class IconCache:
         return self._tray_icon("error")
 
     def updates(self, count: int) -> QIcon:
-        """Return an updates-available icon with a badge count."""
+        """Return an updates-available icon: the count itself is the marking."""
         key = str(count) if count < 100 else "99+"
         if key not in self._updates:
-            color, glyph = _TRAY_KINDS["updates"]
-            self._updates[key] = _make_icon(
-                self._colors[color],
-                key,
-                self._colors["badge"],
-                glyph=glyph,
-            )
+            color, _glyph = _TRAY_KINDS["updates"]
+            self._updates[key] = _make_icon(self._colors[color], numeral=key)
         return self._updates[key]
 
     def _tray_icon(self, kind: str) -> QIcon:
@@ -167,17 +163,31 @@ def spinner_pixmaps(size: int = ICON_MD) -> list[QPixmap]:
     return frames
 
 
-def _make_icon(
-    color: str,
-    badge_text: str = "",
-    badge_color: str = "",
-    glyph: str = "arrow",
-) -> QIcon:
-    """Create a 64×64 icon with a coloured circle, glyph, and optional badge."""
-    pix = QPixmap(_SIZE, _SIZE)
+_ICON_SIZES = (16, 22, 24, 32, 44, 48, 64)
+# Height of the count numeral on the 64 px master, by number of characters.
+_NUMERAL_PX = {1: 40, 2: 33, 3: 25}
+
+
+def _make_icon(color: str, glyph: str = "blank", *, numeral: str = "") -> QIcon:
+    """Create a disc icon with a glyph, or with a count as its only marking.
+
+    It is drawn natively at every size it is shown at instead of being scaled
+    down from one master, which keeps edges and numerals crisp at the 22 px
+    tray.
+    """
+    icon = QIcon()
+    for size in _ICON_SIZES:
+        icon.addPixmap(_draw_icon(color, glyph, numeral, size))
+    return icon
+
+
+def _draw_icon(color: str, glyph: str, numeral: str, size: int) -> QPixmap:
+    pix = QPixmap(size, size)
     pix.fill(QColor(0, 0, 0, 0))
     p = QPainter(pix)
     p.setRenderHint(QPainter.RenderHint.Antialiasing)
+    # The geometry below is written for the 64 px master.
+    p.scale(size / _SIZE, size / _SIZE)
 
     # Main circle
     p.setBrush(QColor(color))
@@ -186,7 +196,10 @@ def _make_icon(
 
     p.setBrush(QColor("#ffffff"))
     cx, cy = _SIZE / 2, _SIZE / 2
-    if glyph == "reboot":
+    if numeral:
+        p.resetTransform()  # the numeral is sized in device pixels, so it stays sharp
+        _draw_numeral(p, numeral, size)
+    elif glyph == "reboot":
         # Circular-arrows style reboot hint drawn from arc segments.
         _draw_reboot_glyph(p, cx, cy)
     elif glyph == "check":
@@ -216,23 +229,38 @@ def _make_icon(
         p.drawPolygon(arrow)
     # glyph == "blank": no glyph, plain disc.
 
-    # Badge
-    if badge_text and badge_color:
-        badge_r = 14
-        bx, by = _SIZE - badge_r - 1, badge_r + 1
-        p.setBrush(QColor(badge_color))
-        p.drawEllipse(QRectF(bx - badge_r, by - badge_r, badge_r * 2, badge_r * 2))
-        p.setPen(QColor("#ffffff"))
-        font = QFont("sans-serif", 12, QFont.Weight.Bold)
-        p.setFont(font)
-        p.drawText(
-            QRectF(bx - badge_r, by - badge_r, badge_r * 2, badge_r * 2),
-            Qt.AlignmentFlag.AlignCenter,
-            badge_text,
-        )
-
     p.end()
-    return QIcon(pix)
+    return pix
+
+
+def _draw_numeral(p: QPainter, numeral: str, size: int) -> None:
+    """Draw the update count as the icon's main element, fitted inside the disc."""
+    available = size - 7  # the disc is 4 px narrower than the icon on the 64 px master
+
+    def fitted(text: str) -> QFont | None:
+        """A bold font as large as the table allows, shrunk until the text fits."""
+        font = QFont("sans-serif")
+        font.setWeight(QFont.Weight.Bold)
+        pixel = max(7, round(_NUMERAL_PX[min(len(text), 3)] * size / _SIZE))
+        while True:
+            font.setPixelSize(pixel)
+            if QFontMetrics(font).horizontalAdvance(text) <= available:
+                return font
+            if pixel <= 7:
+                return None
+            pixel -= 1
+
+    font, text = fitted(numeral), numeral
+    if font is None and numeral.endswith("+"):
+        # At the smallest size "99" stands in for "99+", which would not fit.
+        font, text = fitted(numeral[:-1]), numeral[:-1]
+    if font is None:
+        font = QFont("sans-serif")
+        font.setWeight(QFont.Weight.Bold)
+        font.setPixelSize(7)
+    p.setFont(font)
+    p.setPen(QColor("#ffffff"))
+    p.drawText(QRectF(0, 1, size, size), Qt.AlignmentFlag.AlignCenter, text)
 
 
 def _white_pen(width: float) -> QPen:

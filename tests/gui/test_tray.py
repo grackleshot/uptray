@@ -837,6 +837,7 @@ def test_active_run_is_visible_and_all_launch_actions_refocus_it(
         closed = Signal()
         monitor_status = "Preparing update"
         is_active = True
+        is_dry_run = False
 
         def __init__(self, *_a: object, **_kw: object) -> None:
             super().__init__()
@@ -875,6 +876,80 @@ def test_active_run_is_visible_and_all_launch_actions_refocus_it(
     tray._run_topgrade_terminal()
     assert calls == ["show", "focus"] * 3
     assert tray.icon().cacheKey() == tray._icon_cache.checking().cacheKey()
+
+
+def _two_updates() -> list[CheckResult]:
+    packages = [Update("linux", "1", "2", "pacman"), Update("mesa", "1", "2", "pacman")]
+    return [CheckResult(source="pacman", updates=packages)]
+
+
+def _shown(tray: Tray) -> int:
+    return tray.icon().cacheKey()
+
+
+def test_icon_keeps_its_count_while_a_check_runs(
+    tray: Tray, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A periodic check does not replace the count with the clock and back."""
+    monkeypatch.setattr("uptray.gui.tray.send_notification", lambda *_a, **_kw: None)
+    monkeypatch.setattr("uptray.gui.tray.maintenance_summary", lambda: [])
+    monkeypatch.setattr("uptray.gui.tray.is_online", lambda: True)
+    monkeypatch.setattr("uptray.gui.tray.CheckThread", lambda _cfg: _NoopCheckThread())
+    tray._on_check_done(_two_updates())
+    assert _shown(tray) == tray._icon_cache.updates(2).cacheKey()
+
+    tray._start_check()
+
+    assert _shown(tray) == tray._icon_cache.updates(2).cacheKey()
+
+
+def test_first_check_shows_the_clock(tray: Tray, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("uptray.gui.tray.is_online", lambda: True)
+    monkeypatch.setattr("uptray.gui.tray.CheckThread", lambda _cfg: _NoopCheckThread())
+    assert _shown(tray) == tray._icon_cache.idle().cacheKey()
+
+    tray._start_check()
+
+    assert _shown(tray) == tray._icon_cache.checking().cacheKey()
+
+
+def test_preview_keeps_the_count_and_an_update_shows_the_clock(
+    tray: Tray, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A preview leaves the list true; an update in progress makes it stale."""
+    from types import SimpleNamespace
+
+    found = _two_updates()
+    window = SimpleNamespace(is_active=True, is_dry_run=True)
+    monkeypatch.setattr(tray, "_active_run", lambda: window)
+    tray._last_check = datetime.now().astimezone()  # a state is known and still true
+    tray._refresh_icon(2, False, found)
+    assert _shown(tray) == tray._icon_cache.updates(2).cacheKey()
+
+    window.is_dry_run = False
+    tray._refresh_icon(2, False, found)
+    assert _shown(tray) == tray._icon_cache.checking().cacheKey()
+
+
+def test_verification_after_a_run_shows_the_clock_only_for_an_update(
+    tray: Tray, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(tray, "_start_check", lambda **_kwargs: False)
+    tray._results = _two_updates()
+    tray._last_check = datetime.now().astimezone()
+    tray._run_window = SimpleNamespace(is_active=False, is_dry_run=True)
+    try:
+        tray._on_run_finished(0)
+        assert tray._verifying
+        assert _shown(tray) == tray._icon_cache.updates(2).cacheKey()
+
+        tray._run_window = SimpleNamespace(is_active=False, is_dry_run=False)
+        tray._on_run_finished(0)
+        assert _shown(tray) == tray._icon_cache.checking().cacheKey()
+    finally:
+        tray._run_window = None
 
 
 @pytest.mark.parametrize(

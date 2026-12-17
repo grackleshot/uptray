@@ -19,7 +19,7 @@ existing topgrade setup when you choose to update.
 
 ## Features
 
-- **System tray applet** with periodic update checking and a badge counter
+- **System tray applet** with periodic update checking. The update count is the icon itself, large enough to read, and it stays put while a check or a preview runs; only an update in progress replaces it with the clock
 - **Multi-source checking**: pacman, AUR (paru/yay/pikaur), Flatpak version and branch, firmware, reboot state — checkers run in parallel
 - **Smart notifications**: deduplication that survives restarts, quiet hours, snooze, desktop action buttons, optional sound, and critical-urgency reboot alerts
 - **Arch news**: reads the [archlinux.org news feed](https://archlinux.org/feeds/news/), flags items published since you last read the news, and opens them from the tray menu

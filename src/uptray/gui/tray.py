@@ -144,6 +144,7 @@ class Tray(QSystemTrayIcon):
         self._check_thread: CheckThread | None = None
         self._check_superseded = False
         self._verifying = False
+        self._verifying_real = False
         self._offline = False
         self._closing = False
         self._run_window: RunWindow | None = None
@@ -329,11 +330,13 @@ class Tray(QSystemTrayIcon):
             return False
         self._offline = False
         self._offline_retry.stop()
-        self.setIcon(self._icon_cache.checking())
         self._check_thread = CheckThread(self._cfg)
         self._check_thread.finished.connect(self._on_check_thread_finished)
         self._update_status_surfaces()
         self._check_thread.start()
+        self._refresh_icon(
+            self._package_total(), is_reboot_pending(self._updates_by_source()), self._results
+        )
         return True
 
     @Slot()
@@ -352,17 +355,23 @@ class Tray(QSystemTrayIcon):
             self._start_check()
             return
         self._verifying = False
+        self._verifying_real = False
         self._on_check_done(thread.results, thread.news)
 
     def _on_run_finished(self, _returncode: int) -> None:
         if self._closing:
             return
+        window = self._run_window
         self._verifying = True
+        # After a preview the list is still true; after an update it no longer is.
+        self._verifying_real = window is None or not window.is_dry_run
         self._check_superseded = self._check_thread is not None
         self._db_debounce.stop()
-        self.setIcon(self._icon_cache.checking())
         self._build_menu()
         self._update_status_surfaces()
+        self._refresh_icon(
+            self._package_total(), is_reboot_pending(self._updates_by_source()), self._results
+        )
         self._start_check()
 
     def _on_check_done(self, results: list[CheckResult], news: object = None) -> None:
@@ -423,7 +432,10 @@ class Tray(QSystemTrayIcon):
         reboot_pending: bool,
         results: list[CheckResult],
     ) -> None:
-        if self._verifying or self._check_thread is not None or self._active_run() is not None:
+        """Show the last known state. A check under way does not hide it."""
+        busy = self._check_thread is not None or self._active_run() is not None or self._verifying
+        if (self._last_check is None and busy) or self._state_is_changing():
+            # Nothing is known yet, or an update is changing what is true.
             self.setIcon(self._icon_cache.checking())
         elif total > 0:
             self.setIcon(self._icon_cache.updates(total))
@@ -435,6 +447,16 @@ class Tray(QSystemTrayIcon):
             self.setIcon(self._icon_cache.idle())
         else:
             self.setIcon(self._icon_cache.uptodate())
+
+    def _state_is_changing(self) -> bool:
+        """Whether an update is being applied, or the check that follows one is under way.
+
+        A plain check or a preview leaves the list true, so the count stays.
+        """
+        window = self._active_run()
+        if window is not None and not window.is_dry_run:
+            return True
+        return self._verifying and self._verifying_real
 
     # ------------------------------------------------------------------
     # Reboot / maintenance / news
@@ -936,7 +958,9 @@ class Tray(QSystemTrayIcon):
         window.monitor_status_changed.connect(self._on_monitor_status_changed)
         window.closed.connect(partial(self._on_run_window_closed, window))
         if window.is_active:
-            self.setIcon(self._icon_cache.checking())
+            self._refresh_icon(
+                self._package_total(), is_reboot_pending(self._updates_by_source()), self._results
+            )
         self._update_status_surfaces()
         window.show()
 
