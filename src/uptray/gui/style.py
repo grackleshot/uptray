@@ -116,6 +116,30 @@ def _build_qss(tokens: Mapping[str, str]) -> str:
         padding: 0 4px;
         color: {t['text']};
     }}
+    QTabWidget::pane {{
+        background: {t['card']};
+        border: 1px solid {t['border']};
+        border-radius: 8px;
+        top: 4px;
+    }}
+    QTabBar::tab {{
+        background: transparent;
+        color: {t['muted']};
+        border: 1px solid transparent;
+        border-radius: 6px;
+        padding: 6px 12px;
+        margin-right: 2px;
+    }}
+    QTabBar::tab:hover {{
+        color: {t['text']};
+        border-color: {t['border']};
+    }}
+    /* Same padding and weight in every state, so choosing a tab moves nothing. */
+    QTabBar::tab:selected {{
+        background: {t['card']};
+        color: {t['text']};
+        border-color: {t['border']};
+    }}
     QPushButton {{
         background: {t['card']};
         color: {t['text']};

@@ -35,7 +35,7 @@ existing topgrade setup when you choose to update.
 - **Source-specific updates** are available from the button below the package list or a source’s context menu. Select a source or package to see the action. Pacman and AUR share the system step. The action passes `--only STEP` to Topgrade, which also honors steps in your configured `misc.only` list.
 - **Topgrade integration**: respects your `topgrade.toml` (including `misc.disable`, `misc.only`, and `topgrade.d/` drop-ins), launches in your preferred terminal
 - **Package navigation**: double-click a package in the updates dialog to open its upstream page. The tray menu keeps the same rows in the same places whatever the check found; while a snooze is on, its Snooze row becomes **Cancel snooze**
-- **Settings dialog**: edit interval (in minutes), sources including firmware and reboot, quiet hours, terminals, icons, and the autostart toggle without touching TOML; Restore Defaults resets the form
+- **Settings dialog**: three pages — **Checking**, **Running**, **Tray & alerts** — hold the interval (in minutes), sources including firmware and reboot, run mode, terminal priority, the tray's left-click action, snooze duration, icon style, notifications, quiet hours, and the autostart toggle, without touching TOML and without scrolling. Each setting explains itself right under its field; **Save** stays disabled while the quiet hours are invalid, and Restore Defaults resets the form
 - **Colorblind-safe icon palette** (`tray.icon_style = "colorblind"`) plus a dedicated reboot-required icon
 - **Single instance**: a second tray launch exits instead of duplicating notifications
 - **Plugin architecture**: add custom checkers via entry points
@@ -243,7 +243,7 @@ sound = false           # request the notification server's default sound
 
 # Tray behavior
 [tray]
-click_action = "default"      # "default", "show_updates", "run_topgrade"
+click_action = "show_updates"  # "show_updates" or "run_topgrade" ("default" is an older name for "show_updates")
 snooze_hours = 4
 icon_style = "default"        # "default" or "colorblind"
 ```

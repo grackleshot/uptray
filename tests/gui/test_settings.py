@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import pytest
+
 import uptray.core.autostart as autostart
 from uptray.core.models import (
     Config,
@@ -10,7 +12,13 @@ from uptray.core.models import (
     SourceConfig,
     TrayConfig,
 )
-from uptray.gui.settings import SettingsDialog
+
+pytest.importorskip("PySide6")
+
+from PySide6.QtCore import QPoint  # noqa: E402
+from PySide6.QtWidgets import QDialog  # noqa: E402
+
+from uptray.gui.settings import SettingsDialog  # noqa: E402
 
 
 def _sample_config() -> Config:
@@ -69,14 +77,24 @@ def test_settings_edits_apply(qapp) -> None:  # noqa: ANN001
 
 
 def test_click_action_choices_use_the_tray_menu_vocabulary(qapp) -> None:  # noqa: ANN001
-    """The combobox names each behaviour the way the tray menu does."""
+    """Two behaviours, named the way the tray menu names them.
+
+    "Default (view updates)" was a third choice that behaved exactly like
+    "View updates dialog".
+    """
     dialog = SettingsDialog(_sample_config())
     box = dialog._click_action
     choices = {box.itemData(i): box.itemText(i) for i in range(box.count())}
 
-    assert choices["run_topgrade"] == "Update now"
-    assert choices["show_updates"].startswith("View updates")
-    assert len(set(choices.values())) == len(choices)  # no two rows read alike
+    assert choices == {"show_updates": "View updates", "run_topgrade": "Update now"}
+
+
+def test_stored_default_click_action_reads_as_view_updates(qapp) -> None:  # noqa: ANN001
+    """A config that still says "default" opens on the choice it always meant."""
+    dialog = SettingsDialog(Config())  # TrayConfig.click_action == "default"
+
+    assert dialog._click_action.currentText() == "View updates"
+    assert dialog.get_config().tray.click_action == "show_updates"
 
 
 def test_all_builtin_sources_have_checkboxes(qapp) -> None:  # noqa: ANN001
@@ -106,18 +124,82 @@ def test_interval_shown_in_minutes(qapp) -> None:  # noqa: ANN001
     assert dialog.get_config().check_interval == 2700
 
 
-def test_quiet_hours_warning_visibility(qapp) -> None:  # noqa: ANN001
+def test_invalid_quiet_hours_hold_save(qapp, tmp_path, monkeypatch) -> None:  # noqa: ANN001
+    """Save used to accept quiet hours that would silently do nothing."""
+    dest = tmp_path / "autostart"
+    monkeypatch.setattr(autostart, "AUTOSTART_DIR", dest)
+    monkeypatch.setattr(autostart, "AUTOSTART_FILE", dest / "uptray.desktop")
     dialog = SettingsDialog(_sample_config())  # 23 -> 7
     assert dialog._quiet_warning.isHidden()
+    assert dialog._save.isEnabled()
 
-    dialog._quiet_end.setCurrentIndex(dialog._quiet_start.currentIndex())
+    dialog._quiet_end.setCurrentIndex(dialog._quiet_start.currentIndex())  # 23 -> 23
     assert not dialog._quiet_warning.isHidden()
+    assert not dialog._save.isEnabled()
+    assert dialog._save.toolTip()  # the reason travels with the button
+    dialog._autostart.setChecked(True)
+    dialog.accept()
+    assert not autostart.AUTOSTART_FILE.exists()  # a held Save applies nothing
+    assert dialog.result() == QDialog.DialogCode.Rejected
 
     dialog._quiet_end.setCurrentIndex(0)  # one side off
-    assert not dialog._quiet_warning.isHidden()
+    assert not dialog._save.isEnabled()
 
     dialog._quiet_start.setCurrentIndex(0)  # both off
     assert dialog._quiet_warning.isHidden()
+    assert dialog._save.isEnabled()
+    assert dialog._save.toolTip() == ""
+    dialog.accept()
+    assert autostart.AUTOSTART_FILE.exists()
+
+
+def test_settings_has_three_pages_that_need_no_scrolling(qapp, qtbot) -> None:  # noqa: ANN001
+    dialog = SettingsDialog(_sample_config())
+    qtbot.addWidget(dialog)
+    dialog.show()
+    dialog.resize(dialog.sizeHint())
+
+    tabs = dialog._tabs
+    names = [tabs.tabText(i).replace("&&", "&") for i in range(tabs.count())]
+    assert names == ["Checking", "Running", "Tray & alerts"]
+    assert dialog.sizeHint().height() < 700  # fits an 864px-high screen with room to spare
+    on_page = {
+        dialog._interval: 0,
+        dialog._source_boxes["pacman"]: 0,
+        dialog._run_mode: 1,
+        dialog._terminals: 1,  # the terminal is for running updates, not for checking
+        dialog._click_action: 2,
+        dialog._quiet_start: 2,
+        dialog._autostart: 2,
+    }
+    for index in range(tabs.count()):
+        tabs.setCurrentIndex(index)
+        page = tabs.widget(index)
+        # Laid out = the page fills its viewport (a taller page would keep its own height).
+        qtbot.waitUntil(
+            lambda page=page: page.verticalScrollBar().maximum() > 0
+            or page.widget().height() == page.viewport().height()
+        )
+        assert page.verticalScrollBar().maximum() == 0
+    for widget, index in on_page.items():
+        assert tabs.widget(index).isAncestorOf(widget), (index, widget)
+
+
+def test_caption_sits_with_its_own_field(qapp, qtbot) -> None:  # noqa: ANN001
+    """A caption is a few pixels under its control and a full row gap above the next."""
+    dialog = SettingsDialog(_sample_config())
+    qtbot.addWidget(dialog)
+    dialog.show()
+    dialog.resize(dialog.sizeHint())
+    top = lambda widget: widget.mapTo(dialog, QPoint(0, 0)).y()  # noqa: E731
+    caption = dialog._interval.parentWidget().layout().itemAt(1).widget()
+    next_control = dialog._source_boxes["pacman"]
+
+    own_gap = top(caption) - (top(dialog._interval) + dialog._interval.height())
+    next_gap = top(next_control) - (top(caption) + caption.height())
+
+    assert own_gap <= 4
+    assert next_gap >= own_gap * 3
 
 
 def test_autostart_toggle_applies_on_accept(qapp, tmp_path, monkeypatch) -> None:  # noqa: ANN001
