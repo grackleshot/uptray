@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from datetime import datetime
 
 
@@ -10,6 +11,14 @@ def count(n: int, word: str, plural: str | None = None) -> str:
     if n == 1:
         return f"{n} {word}"
     return f"{n} {plural or word + 's'}"
+
+
+def listing(names: Iterable[str]) -> str:
+    """Join names the way a sentence does: "pacman", "pacman and AUR", "a, b and c"."""
+    names = list(names)
+    if len(names) <= 2:
+        return " and ".join(names)
+    return ", ".join(names[:-1]) + f" and {names[-1]}"
 
 
 def time_ago(when: datetime, now: datetime | None = None) -> str:

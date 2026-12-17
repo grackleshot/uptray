@@ -40,6 +40,77 @@ def tray(mock_cfg: Config, qapp, tmp_path) -> Tray:  # noqa: ANN001
     )
 
 
+class _FakeUpdatesDialog:
+    """Stands in for the updates dialog and records what the tray shows it."""
+
+    def __init__(
+        self,
+        sink: list[_FakeUpdatesDialog],
+        results: list[CheckResult],
+        checked_at: datetime | None,
+        on_exec: Callable[[_FakeUpdatesDialog], None] | None,
+    ) -> None:
+        self.results = results
+        self.checked_at = checked_at
+        self.shown: list[tuple[object, ...]] = []
+        self.callbacks: dict[str, Callable[..., object]] = {}
+        self.brought_forward = 0
+        self._on_exec = on_exec
+        sink.append(self)
+
+    def set_on_run(self, callback: Callable[[], None]) -> None:
+        self.callbacks["run"] = callback
+
+    def set_on_preview(self, callback: Callable[[], None]) -> None:
+        self.callbacks["preview"] = callback
+
+    def set_on_run_only(self, callback: Callable[[list[str]], None]) -> None:
+        self.callbacks["run_only"] = callback
+
+    def set_on_check(self, callback: Callable[[], None]) -> None:
+        self.callbacks["check"] = callback
+
+    def set_on_settings(self, callback: Callable[[], None]) -> None:
+        self.callbacks["settings"] = callback
+
+    def show_checking(self, waiting: str | None = None) -> None:
+        self.shown.append(("checking", waiting))
+
+    def show_results(
+        self, results: list[CheckResult], checked_at: datetime | None = None
+    ) -> None:
+        self.shown.append(("results", results, checked_at))
+
+    def showNormal(self) -> None:  # noqa: N802
+        self.brought_forward += 1
+
+    def raise_(self) -> None: ...
+
+    def activateWindow(self) -> None:  # noqa: N802
+        ...
+
+    def exec(self) -> int:
+        if self._on_exec is not None:
+            self._on_exec(self)
+        return 0
+
+    def deleteLater(self) -> None:  # noqa: N802
+        ...
+
+
+def _fake_updates_dialog(
+    monkeypatch: pytest.MonkeyPatch,
+    on_exec: Callable[[_FakeUpdatesDialog], None] | None = None,
+) -> list[_FakeUpdatesDialog]:
+    """Swap the tray's updates dialog for a recording one; returns each it opens."""
+    opened: list[_FakeUpdatesDialog] = []
+    monkeypatch.setattr(
+        "uptray.gui.tray.UpdatesDialog",
+        lambda results, *, checked_at: _FakeUpdatesDialog(opened, results, checked_at, on_exec),
+    )
+    return opened
+
+
 def test_tray_initialization(tray: Tray) -> None:
     """Build real Qt tray objects and expose the expected menu actions."""
     assert tray.toolTip() == APP_NAME
@@ -205,11 +276,14 @@ def test_reboot_check_without_packages_keeps_idle_icon(
 ) -> None:
     messages: list[str] = []
     monkeypatch.setattr("uptray.gui.tray.send_message", lambda title, *_a: messages.append(title))
+    opened = _fake_updates_dialog(monkeypatch)
 
     tray._on_check_done([CheckResult(source="reboot")])
     tray._show_updates()
 
-    assert messages == ["No package sources checked"]
+    # The dialog answers "Nothing to check" itself; no balloon is needed.
+    assert messages == []
+    assert [dialog.results for dialog in opened] == [[CheckResult(source="reboot")]]
     assert "No package sources checked" in tray.toolTip()
     assert "System is up to date" not in tray.toolTip()
     assert tray.icon().cacheKey() == tray._icon_cache.idle().cacheKey()
@@ -854,41 +928,158 @@ def test_default_left_click_shows_updates(tray: Tray, monkeypatch: pytest.Monkey
 
 def test_show_updates_opens_dialog_on_errors(tray: Tray, monkeypatch: pytest.MonkeyPatch) -> None:
     """The dialog learns when the list was checked and how to recover from errors."""
-    opened: list[tuple[object, object]] = []
-    callbacks: dict[str, Callable[[], None]] = {}
+    seen: list[object] = []
 
-    class FakeDialog:
-        def __init__(self, results: object, *, checked_at: object) -> None:
-            opened.append((results, checked_at))
+    def while_open(dialog: _FakeUpdatesDialog) -> None:
+        seen.append((dialog.results, dialog.checked_at))
+        dialog.callbacks["check"]()  # answered while the dialog is still open
 
-        def set_on_run(self, _cb: object) -> None: ...
-
-        def set_on_preview(self, _cb: object) -> None: ...
-
-        def set_on_run_only(self, _cb: object) -> None: ...
-
-        def set_on_check(self, cb: Callable[[], None]) -> None:
-            callbacks["check"] = cb
-
-        def set_on_settings(self, cb: Callable[[], None]) -> None:
-            callbacks["settings"] = cb
-
-        def exec(self) -> int:
-            return 0
-
+    opened = _fake_updates_dialog(monkeypatch, while_open)
     fired: list[str] = []
-    monkeypatch.setattr("uptray.gui.tray.UpdatesDialog", FakeDialog)
-    monkeypatch.setattr(tray, "_check_now", lambda: fired.append("check"))
+    monkeypatch.setattr("uptray.gui.tray.is_online", lambda: False)
     monkeypatch.setattr(tray, "_open_settings", lambda: fired.append("settings"))
     tray._results = [CheckResult(source="pacman", error="boom")]
     tray._last_check = datetime.now().astimezone() - timedelta(minutes=4)
 
     tray._show_updates()
 
-    assert opened == [(tray._results, tray._last_check)]
-    callbacks["check"]()
-    callbacks["settings"]()
-    assert fired == ["check", "settings"]
+    assert seen == [(tray._results, tray._last_check)]
+    opened[0].callbacks["settings"]()
+    assert fired == ["settings"]
+    # Offline, the tray answers why nothing is running.
+    assert opened[0].shown == [("checking", "offline")]
+
+
+def test_open_updates_dialog_follows_each_check(
+    tray: Tray, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """While the dialog is open, a finished check replaces what it shows."""
+    fresh = [
+        CheckResult(source="pacman", updates=[Update("linux", "6.12.8-1", "6.12.9-1", "pacman")])
+    ]
+    stale = [CheckResult(source="pacman")]
+    checked = datetime.now().astimezone() - timedelta(hours=1)
+    monkeypatch.setattr("uptray.gui.tray.send_notification", lambda *_a, **_kw: None)
+    monkeypatch.setattr("uptray.gui.tray.maintenance_summary", lambda: [])
+    seen: list[object] = []
+
+    def while_open(dialog: _FakeUpdatesDialog) -> None:
+        seen.append(tray._updates_dialog is dialog)
+        tray._on_check_done(fresh)
+
+    opened = _fake_updates_dialog(monkeypatch, while_open)
+    tray._results = stale
+    tray._last_check = checked
+
+    tray._show_updates()
+    dialog = opened[0]
+    assert (dialog.results, dialog.checked_at) == (stale, checked)
+    assert seen == [True]
+    assert dialog.shown == [("results", fresh, tray._last_check)]
+
+    # Closed: a later check does not reach it, and a click opens a fresh dialog.
+    tray._on_check_done(stale)
+    assert len(dialog.shown) == 1
+    tray._show_updates()
+    assert len(opened) == 2 and opened[1].results == stale
+
+
+def test_view_updates_while_verifying_waits_for_the_fresh_check(
+    tray: Tray, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """After a run the old list no longer applies: the dialog waits instead of a balloon."""
+    messages: list[str] = []
+    monkeypatch.setattr("uptray.gui.tray.send_message", lambda title, *_a: messages.append(title))
+    opened = _fake_updates_dialog(monkeypatch)
+    tray._verifying = True
+    tray._last_check = datetime.now().astimezone() - timedelta(minutes=1)
+
+    tray._show_updates()
+    assert messages == []
+    assert opened[0].shown == [("checking", None)]
+
+    tray._offline = True
+    tray._show_updates()
+    assert opened[1].shown == [("checking", "offline")]
+
+
+def test_an_open_updates_dialog_is_brought_forward_not_duplicated(
+    tray: Tray, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    opened = _fake_updates_dialog(monkeypatch, lambda dialog: tray._show_updates())
+
+    tray._show_updates()
+
+    assert len(opened) == 1
+    assert opened[0].brought_forward == 1
+
+
+def test_check_from_an_open_dialog_waits_for_a_running_update(
+    tray: Tray, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A result taken mid-update would be thrown away, so the dialog says so instead."""
+    forced: list[None] = []
+    monkeypatch.setattr(tray, "_force_check", lambda: forced.append(None))
+    monkeypatch.setattr(tray, "_active_run", lambda: object())
+    opened = _fake_updates_dialog(monkeypatch, lambda dialog: dialog.callbacks["check"]())
+
+    tray._show_updates()
+
+    assert opened[0].shown == [("checking", "update")]
+    assert forced == []
+
+
+def test_check_from_an_open_dialog_starts_a_check(
+    tray: Tray, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("uptray.gui.tray.is_online", lambda: True)
+    monkeypatch.setattr("uptray.gui.tray.CheckThread", lambda _cfg: _NoopCheckThread())
+    opened = _fake_updates_dialog(monkeypatch, lambda dialog: dialog.callbacks["check"]())
+
+    tray._show_updates()
+
+    assert opened[0].shown == [("checking", None)]
+
+
+class _NoopCheckThread:
+    """A check thread that never finishes: the dialog must stay on "Checking"."""
+
+    def __init__(self) -> None:
+        self.finished = _SignalStub()
+
+    def start(self) -> None: ...
+
+    def isRunning(self) -> bool:  # noqa: N802
+        return False
+
+
+class _SignalStub:
+    def connect(self, _slot: object) -> None: ...
+
+
+def test_check_maintenance_opens_the_dialog_even_when_clean(
+    tray: Tray, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    messages: list[str] = []
+    monkeypatch.setattr("uptray.gui.tray.send_message", lambda s, *_a, **_k: messages.append(s))
+    monkeypatch.setattr("uptray.gui.tray.maintenance_summary", lambda: [])
+    opened: list[list[object]] = []
+
+    class FakeMaintenanceDialog:
+        def __init__(self, findings: list[object]) -> None:
+            opened.append(findings)
+
+        def exec(self) -> int:
+            return 0
+
+    monkeypatch.setattr("uptray.gui.tray.MaintenanceDialog", FakeMaintenanceDialog)
+    before = tray._state.maintenance_check_date
+
+    tray._check_maintenance()
+
+    assert opened == [[]]
+    assert messages == []
+    assert tray._state.maintenance_check_date == before  # a clean result is not a reminder
 
 
 def test_shutdown_waits_a_bounded_time_for_a_running_check(tray: Tray) -> None:

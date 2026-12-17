@@ -149,6 +149,7 @@ class Tray(QSystemTrayIcon):
         self._offline = False
         self._closing = False
         self._run_window: RunWindow | None = None
+        self._updates_dialog: UpdatesDialog | None = None  # open only during its exec()
 
         # Persistent state: restore snooze and notification dedup count.
         self._state: AppState = load_state(state_path)
@@ -328,19 +329,22 @@ class Tray(QSystemTrayIcon):
     # ------------------------------------------------------------------
     # Check lifecycle
 
-    def _start_check(self, *, force: bool = False) -> None:
+    def _start_check(self, *, force: bool = False) -> bool:
+        """Start a check unless one is running. Returns whether one is under way."""
         # A stopped thread may still have its finished signal queued on the GUI thread.
-        if self._closing or self._check_thread is not None:
-            return
+        if self._closing:
+            return False
+        if self._check_thread is not None:
+            return True
         if self._is_snoozed() and not (force or self._verifying):
             self._update_status_surfaces()
-            return
+            return False
         if not is_online():
             self._offline = True
             if not self._offline_retry.isActive():
                 self._offline_retry.start(OFFLINE_RETRY_MS)
             self._update_status_surfaces()
-            return
+            return False
         self._offline = False
         self._offline_retry.stop()
         self.setIcon(self._icon_cache.checking())
@@ -348,6 +352,7 @@ class Tray(QSystemTrayIcon):
         self._check_thread.finished.connect(self._on_check_thread_finished)
         self._update_status_surfaces()
         self._check_thread.start()
+        return True
 
     @Slot()
     def _on_check_thread_finished(self) -> None:
@@ -427,6 +432,8 @@ class Tray(QSystemTrayIcon):
         self._persist_state()
         self._build_menu()
         self._update_status_surfaces()
+        if self._updates_dialog is not None:
+            self._updates_dialog.show_results(results, self._last_check)
 
     def _refresh_icon(
         self,
@@ -738,11 +745,15 @@ class Tray(QSystemTrayIcon):
         save_state(self._state, self._state_path)
 
     def _check_now(self) -> None:
+        self._force_check()
+
+    def _force_check(self) -> bool:
+        """Check now, snooze notwithstanding. Returns whether a check is under way."""
         if self._is_snoozed():
             self._snooze_until = None
             self._snooze_timer.stop()
             self._notification_engine.reset_deduplication()
-        self._start_check()
+        return self._start_check()
 
     def _on_snooze_expired(self) -> None:
         self._snooze_until = None
@@ -767,28 +778,41 @@ class Tray(QSystemTrayIcon):
     # Windows and actions
 
     def _show_updates(self) -> None:
-        if self._verifying:
-            send_message(
-                "Verifying updates", "Package results will be available after the check."
-            )
-            return
-        has_errors = any(result.error is not None for result in self._results)
-        reboot_pending = is_reboot_pending(self._updates_by_source())
-        if not (total_updates(self._results) or has_errors or reboot_pending):
-            if self._last_check is None:
-                send_message("No results yet", "Choose Check now to check for package updates.")
-            elif not has_package_sources(self._results):
-                send_message("No package sources checked", "Check your update source settings.")
-            else:
-                send_message("No updates", "Your system is up to date.")
+        """Open the updates dialog. It stays open across checks and follows their results."""
+        if self._updates_dialog is not None:
+            # Already open behind another click: bring it forward instead of stacking one.
+            self._updates_dialog.showNormal()
+            self._updates_dialog.raise_()
+            self._updates_dialog.activateWindow()
             return
         dlg = UpdatesDialog(self._results, checked_at=self._last_check)
         dlg.set_on_run(self._run_topgrade)
         dlg.set_on_preview(self._preview_topgrade)
         dlg.set_on_run_only(self._run_topgrade)
-        dlg.set_on_check(self._check_now)
+        dlg.set_on_check(self._check_from_dialog)
         dlg.set_on_settings(self._open_settings)
-        dlg.exec()
+        if self._verifying:
+            # The list from before the run no longer applies; wait for the fresh check.
+            dlg.show_checking("offline" if self._offline else None)
+        elif self._last_check is None and self._check_thread is not None:
+            dlg.show_checking()
+        self._updates_dialog = dlg
+        try:
+            dlg.exec()
+        finally:
+            self._updates_dialog = None
+            dlg.deleteLater()
+
+    def _check_from_dialog(self) -> None:
+        """Start the check an open updates dialog asked for, or say why none can run."""
+        dlg = self._updates_dialog
+        if dlg is None:
+            return
+        if self._active_run() is not None:
+            # A result now would describe the system mid-update and be dropped.
+            dlg.show_checking("update")
+            return
+        dlg.show_checking(None if self._force_check() else "offline")
 
     def _show_history(self) -> None:
         try:
@@ -806,9 +830,8 @@ class Tray(QSystemTrayIcon):
         if findings:
             self._state.maintenance_check_date = date.today().isoformat()
             self._persist_state()
-            MaintenanceDialog(findings).exec()
-        else:
-            self._send_message("No maintenance needed", "Your system looks clean.")
+        # Opened for a clean system too: a balloon can be configured away, a window cannot.
+        MaintenanceDialog(findings).exec()
 
     def _open_settings(self) -> None:
         # Reload so a run-window mode toggle (or other writer) is not overwritten.

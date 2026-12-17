@@ -6,7 +6,7 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
-from uptray.core.text import count, time_ago
+from uptray.core.text import count, listing, time_ago
 
 NOW = datetime(2026, 12, 16, 12, 0, tzinfo=timezone.utc)
 
@@ -19,6 +19,23 @@ def test_count_pluralises(n: int, expected: str) -> None:
 def test_count_accepts_an_irregular_plural() -> None:
     assert count(1, "source", "sources") == "1 source"
     assert count(4, "source", "sources") == "4 sources"
+
+
+@pytest.mark.parametrize(
+    ("names", "expected"),
+    [
+        ([], ""),
+        (["pacman"], "pacman"),
+        (["pacman", "AUR"], "pacman and AUR"),
+        (["pacman", "AUR", "Flatpak"], "pacman, AUR and Flatpak"),
+    ],
+)
+def test_listing_reads_like_a_sentence(names: list[str], expected: str) -> None:
+    assert listing(names) == expected
+
+
+def test_listing_accepts_any_iterable() -> None:
+    assert listing(name.upper() for name in ["a", "b"]) == "A and B"
 
 
 @pytest.mark.parametrize(

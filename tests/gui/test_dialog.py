@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import pytest
 
@@ -14,10 +14,10 @@ from uptray.core.run_history import RunSummary
 
 pytest.importorskip("PySide6")
 
-from PySide6.QtCore import Qt  # noqa: E402
+from PySide6.QtCore import QCoreApplication, QEvent, Qt  # noqa: E402
 from PySide6.QtGui import QKeySequence, QShortcut  # noqa: E402
 from PySide6.QtTest import QTest  # noqa: E402
-from PySide6.QtWidgets import QPushButton, QTreeWidget  # noqa: E402
+from PySide6.QtWidgets import QDialog, QPushButton, QTreeWidget  # noqa: E402
 
 from uptray.core.topgrade_config import ONLY_STEP_FOR_SOURCE  # noqa: E402
 from uptray.gui.dialog import (  # noqa: E402
@@ -59,7 +59,7 @@ def _labels(widget: object) -> list[str]:
     return [re.sub(r"<[^>]+>", "", label.text()) for label in labels]
 
 
-def _buttons(dialog: UpdatesDialog) -> dict[str, QPushButton]:
+def _buttons(dialog: QDialog) -> dict[str, QPushButton]:
     return {button.text(): button for button in dialog.findChildren(QPushButton)}
 
 
@@ -89,7 +89,7 @@ def test_updates_dialog_names_every_failed_source(qapp) -> None:  # noqa: ANN001
 
     texts = _labels(dialog)
     assert "2 sources couldn't be checked" in texts
-    assert "Updates from aur, firmware may be missing." in texts
+    assert "Updates from aur and firmware may be missing." in texts
 
 
 def test_updates_dialog_without_updates_offers_recovery_not_update(qapp) -> None:  # noqa: ANN001
@@ -120,6 +120,148 @@ def test_updates_dialog_header_says_when_the_list_was_checked(qapp, monkeypatch)
 
     without = UpdatesDialog(found)
     assert not any("checked" in text for text in _labels(without))
+
+
+def _checked(minutes: int = 4) -> datetime:
+    return datetime.now(timezone.utc) - timedelta(minutes=minutes)
+
+
+def test_up_to_date_dialog_says_so_and_offers_only_a_new_check(qapp) -> None:  # noqa: ANN001
+    """Nothing to list: a status instead of an empty tree, and no action without an object."""
+    up_to_date = [CheckResult(source) for source in ("pacman", "aur", "flatpak", "firmware")]
+    dialog = UpdatesDialog(up_to_date, checked_at=_checked())
+    calls: list[str] = []
+    dialog.set_on_check(lambda: calls.append("check"))
+    dialog.show()
+
+    texts = _labels(dialog)
+    assert "You're up to date" in texts
+    assert "Nothing to update" in texts
+    assert "Uptray checked pacman, AUR, Flatpak and Firmware 4 min ago." in texts
+    assert dialog._tree is None and dialog._filter is None  # nothing to filter or list
+    assert set(_buttons(dialog)) == {"Check again", "Close"}
+
+    dialog._btn_check.click()
+    assert calls == ["check"]
+    assert dialog.isVisible()  # it stays to show what the check finds
+    dialog.close()
+
+
+def test_up_to_date_dialog_without_a_check_time_leaves_the_time_out(qapp) -> None:  # noqa: ANN001
+    dialog = UpdatesDialog([CheckResult("pacman"), CheckResult("aur")])
+
+    texts = _labels(dialog)
+    assert "You're up to date" in texts
+    assert "Uptray checked pacman and AUR." in texts
+    assert not any("checked " in text and "ago" in text for text in texts)
+
+
+def test_up_to_date_dialog_keeps_the_reboot_banner(qapp) -> None:  # noqa: ANN001
+    dialog = UpdatesDialog(
+        [CheckResult("pacman"), CheckResult("reboot", [Update("kernel", "a", "b", "reboot")])],
+        checked_at=_checked(),
+    )
+
+    texts = _labels(dialog)
+    assert "You're up to date" in texts
+    assert "Reboot required" in texts
+    assert set(_buttons(dialog)) == {"Check again", "Close"}
+
+
+def test_dialog_before_the_first_check_offers_check_now(qapp) -> None:  # noqa: ANN001
+    dialog = UpdatesDialog([])
+    calls: list[str] = []
+    dialog.set_on_check(lambda: calls.append("check"))
+
+    texts = _labels(dialog)
+    assert "Not checked yet" in texts
+    assert "No check has run yet" in texts
+    buttons = _buttons(dialog)
+    assert set(buttons) == {"Check now", "Close"}
+    buttons["Check now"].click()
+    assert calls == ["check"]
+
+
+def test_dialog_with_no_package_sources_points_to_settings(qapp) -> None:  # noqa: ANN001
+    dialog = UpdatesDialog([CheckResult("reboot")], checked_at=_checked())
+    fired: list[str] = []
+    dialog.set_on_settings(lambda: fired.append("settings"))
+    dialog.set_on_check(lambda: fired.append("check"))
+
+    texts = _labels(dialog)
+    assert "No package sources checked" in texts
+    assert "Nothing to check" in texts
+    buttons = _buttons(dialog)
+    assert set(buttons) == {"Settings…", "Close"}
+    buttons["Settings…"].click()
+    assert fired == ["settings"]
+
+
+@pytest.mark.parametrize(
+    ("waiting", "title", "headline"),
+    [
+        (None, "Checking for updates…", "Looking for updates"),
+        ("offline", "Waiting for network", "Uptray is offline"),
+        ("update", "Update in progress", "An update is running"),
+    ],
+)
+def test_dialog_waiting_for_a_check_offers_only_close(qapp, waiting, title, headline) -> None:  # noqa: ANN001
+    dialog = UpdatesDialog([])
+
+    dialog.show_checking(waiting)
+
+    texts = _labels(dialog)
+    assert title in texts
+    assert headline in texts
+    assert set(_buttons(dialog)) == {"Close"}
+
+
+def test_dialog_follows_a_check_in_place(qapp) -> None:  # noqa: ANN001
+    found = [CheckResult("pacman", [Update("linux", "1", "2", "pacman")])]
+    dialog = UpdatesDialog(found)
+    dialog.show()
+    dialog._filter.setText("lin")
+    old_list = dialog._content
+    assert old_list is not None
+
+    dialog.show_checking()
+
+    assert dialog.findChild(QTreeWidget) is None  # the old list leaves the window at once
+    assert dialog._filter is None and dialog._tree is None
+    QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+    from shiboken6 import isValid
+
+    assert not isValid(old_list)  # and is freed on the next turn of the event loop
+
+    dialog.show_results(found, checked_at=_checked())
+    assert dialog._filter is not None and dialog._filter.text() == "lin"  # typed text survives
+    assert dialog._tree is not None and not dialog._tree.isHidden()
+    buttons = set(_buttons(dialog))
+    assert {"Preview updates", "Update now", "Close"} <= buttons
+    assert not buttons & {"Check now", "Check again", "Settings…"}  # nothing left from before
+    assert dialog.focusWidget() is dialog._filter
+    dialog.close()
+
+
+def test_check_again_replaces_the_content_from_inside_the_click(qapp) -> None:  # noqa: ANN001
+    """The clicked button leaves the window while its own click is still being handled."""
+    dialog = UpdatesDialog([CheckResult("pacman")], checked_at=_checked())
+    dialog.show()
+    dialog.set_on_check(dialog.show_checking)  # the tray answers synchronously
+    old = dialog._content
+    assert old is not None
+
+    dialog._btn_check.click()
+
+    assert dialog._btn_check is None  # the waiting state has no such button
+    assert dialog._btn_close is not None and dialog._btn_close.isVisible()
+    assert dialog._retired == [old]  # alive until the event loop gets control
+    QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+    from shiboken6 import isValid
+
+    assert not isValid(old)
+    assert dialog._retired == []
+    dialog.close()
 
 
 def test_updates_dialog_double_click_opens_upstream_url(
@@ -221,6 +363,20 @@ def test_maintenance_dialog_lists_findings(qapp) -> None:  # noqa: ANN001
 
     assert "2 orphan package(s) installed" in dialog._detail.toPlainText()
     assert "foo" in dialog._detail.toPlainText()
+
+
+def test_maintenance_dialog_clean_state(qapp) -> None:  # noqa: ANN001
+    """A clean system gets a status and the facts behind it, not an empty pane."""
+    dialog = MaintenanceDialog([])
+
+    texts = _labels(dialog)
+    assert "All clean" in texts
+    assert "No maintenance needed" in texts
+    assert (
+        "No orphan packages and no unmerged .pacnew or .pacsave files, "
+        "and the package cache is under 2 GiB."
+    ) in texts
+    assert set(_buttons(dialog)) == {"Close"}
 
 
 def test_history_dialog_has_runs_tab_with_clean_text(qapp, tmp_path) -> None:  # noqa: ANN001
@@ -332,7 +488,7 @@ def test_keyboard_source_action_uses_selected_visible_scope(qapp) -> None:  # no
         (1, None, "1 update available"),
         (3, None, "3 updates available"),
         (0, "boom", "Some sources couldn't be checked"),
-        (0, None, "No updates available"),
+        (0, None, "You're up to date"),
     ],
 )
 def test_updates_title(total: int, error: str | None, expected: str) -> None:
