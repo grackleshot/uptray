@@ -391,6 +391,12 @@ class RunWindow(QMainWindow):
     def _build_footer(self, tokens: dict[str, str]) -> QHBoxLayout:
         footer = QHBoxLayout()
         footer.setSpacing(8)
+        # Stop keeps the far left and Close the far right in every state, so
+        # neither changes meaning or place while the window is used.
+        self._btn_cancel = QPushButton(self._stop_text)
+        set_danger(self._btn_cancel)
+        self._btn_cancel.clicked.connect(self._cancel)
+        footer.addWidget(self._btn_cancel)
         scope = QLabel(f"Scope · {_bounded(self._scope, 120)}")
         scope.setToolTip(self._scope)
         scope.setTextFormat(Qt.TextFormat.PlainText)
@@ -412,10 +418,11 @@ class RunWindow(QMainWindow):
         self._btn_hide = QPushButton("Hide to tray")
         self._btn_hide.clicked.connect(self.close)
         footer.addWidget(self._btn_hide)
-        self._btn_cancel = QPushButton(self._stop_text)
-        set_danger(self._btn_cancel)
-        self._btn_cancel.clicked.connect(self._cancel)
-        footer.addWidget(self._btn_cancel)
+        self._btn_close = QPushButton("Close")
+        self._btn_close.clicked.connect(self.close)
+        footer.addWidget(self._btn_close)
+        # While the run is active the window can only be hidden; see closeEvent.
+        self._btn_close.setEnabled(False)
         return footer
 
     @property
@@ -548,11 +555,13 @@ class RunWindow(QMainWindow):
         self._warning_label.hide()
         self._subtitle_label.setToolTip("")
         self._btn_try_again.setDefault(False)
-        self._btn_cancel.setDefault(False)
+        self._btn_close.setDefault(False)
         self._btn_cancel.setText(self._stop_text)
         set_danger(self._btn_cancel)
         self._btn_cancel.setEnabled(True)
+        self._btn_cancel.show()
         self._btn_hide.show()
+        self._btn_close.setEnabled(False)
         self._returncode = None
         self._session = None
         self._log_path = None
@@ -980,13 +989,12 @@ class RunWindow(QMainWindow):
             self._session.resize(rows, cols)
 
     def confirm_stop(self) -> bool:
-        """Ask before interrupting an active update."""
+        """Ask before interrupting an active update. A preview changes nothing, so it just stops."""
         if self._session is None or not self._session.running:
             return True
         if self._is_dry_run:
-            prompt = "Stop this preview?"
-        else:
-            prompt = "Stopping Topgrade partway can leave packages half-installed. Stop anyway?"
+            return True
+        prompt = "Stopping Topgrade partway can leave packages half-installed. Stop anyway?"
         answer = QMessageBox.question(
             self,
             self._stop_text + "?",
@@ -997,9 +1005,10 @@ class RunWindow(QMainWindow):
         return answer == QMessageBox.StandardButton.Yes
 
     def _cancel(self) -> None:
+        """Stop the run. The button exists only while one is active."""
         if self._session is None or not self.is_active:
-            self.close()
-        elif self._session.running and self.confirm_stop() and self.is_active:
+            return
+        if self._session.running and self.confirm_stop() and self.is_active:
             self._cancelling = True
             self._pty_prompt = None
             self._askpass_requests.clear()
@@ -1011,11 +1020,12 @@ class RunWindow(QMainWindow):
 
     def _set_stopped_controls(self) -> None:
         self._btn_hide.hide()
-        self._btn_cancel.setEnabled(True)
-        self._btn_cancel.setText("Close")
-        self._btn_cancel.setProperty("class", None)
-        self._btn_cancel.style().unpolish(self._btn_cancel)
-        self._btn_cancel.style().polish(self._btn_cancel)
+        self._btn_cancel.hide()
+        self._btn_close.setEnabled(True)
+        self._btn_close.setDefault(False)
+        self._btn_close.setProperty("class", None)
+        self._btn_close.style().unpolish(self._btn_close)
+        self._btn_close.style().polish(self._btn_close)
 
     def _show_run_warning(self, message: str) -> None:
         if message not in self._run_warnings:
@@ -1066,8 +1076,8 @@ class RunWindow(QMainWindow):
                 self._btn_run_real.show()
                 self._btn_run_real.setDefault(True)
             else:
-                self._btn_cancel.setDefault(True)
-                set_primary(self._btn_cancel)
+                self._btn_close.setDefault(True)
+                set_primary(self._btn_close)
         else:
             self._progress.hide()
             failed = self._failed_step or self._current_step
@@ -1150,7 +1160,9 @@ class RunWindow(QMainWindow):
 
     def keyPressEvent(self, event: QKeyEvent) -> None:  # noqa: N802
         # Terminal keys must still reach the PTY when Verbose has focus.
-        if event.key() == Qt.Key.Key_Escape and not self.is_active:
+        if event.key() == Qt.Key.Key_Escape and not self._escape_is_taken():
+            # After the run this closes the window. While it runs the same
+            # request only hides it (see closeEvent), exactly as the ✕ does.
             self.close()
             return
         if event.key() in {Qt.Key.Key_Return, Qt.Key.Key_Enter} and self._decision is not None:
@@ -1159,6 +1171,15 @@ class RunWindow(QMainWindow):
                 focus.click()
                 return
         super().keyPressEvent(event)
+
+    def _escape_is_taken(self) -> bool:
+        """During a run, Esc belongs to the terminal or to a question waiting for an answer."""
+        if not self.is_active:
+            return False
+        focus = self.focusWidget()
+        if focus is not None and self._term.isAncestorOf(focus):
+            return True
+        return self._pty_prompt is not None or bool(self._askpass_requests)
 
     def closeEvent(self, event: QCloseEvent) -> None:  # noqa: N802
         save_window_state(self, "run_window", self._body)

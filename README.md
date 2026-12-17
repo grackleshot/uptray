@@ -205,7 +205,7 @@ attempted, including those with zero updates. Checker errors appear under
 
 | Key | Where | Action |
 | --- | --- | --- |
-| Esc | Run window | Close a finished run (never mid-run) |
+| Esc | Run window | Close a finished run; while it runs, hide it to the tray. The terminal and a pending question keep the key for themselves |
 | Ctrl+1 / Ctrl+2 | Run window | Switch to Simple / Verbose view |
 | Ctrl+F | Updates dialog | Focus the package filter |
 | Ctrl+F | Run logs | Find in the log; Enter jumps to the next match |

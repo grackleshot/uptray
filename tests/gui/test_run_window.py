@@ -101,7 +101,7 @@ def test_successful_and_cancelled_runs_do_not_offer_diagnose(
     qtbot.waitUntil(lambda: done._returncode is not None, timeout=5000)
     assert done._returncode == 0
     assert done._btn_diagnose.isHidden()
-    assert done._btn_cancel.isDefault()
+    assert done._btn_close.isDefault()
     done.close()
 
 
@@ -287,13 +287,21 @@ def test_confirmed_cancel_is_not_reported_as_a_failure(
     assert "Update failed" not in [summary for summary, _body in sent_messages]
 
 
-def test_escape_closes_only_when_finished(qapp, qtbot, tmp_path) -> None:  # noqa: ANN001
+def test_escape_hides_a_running_window_and_closes_a_finished_one(
+    qapp, qtbot, tmp_path, sent_messages  # noqa: ANN001
+) -> None:
     from PySide6.QtCore import Qt
     from PySide6.QtTest import QTest
 
     running = _running_window(qtbot, tmp_path)
     QTest.keyClick(running, Qt.Key.Key_Escape)
-    assert running.isVisible()
+    assert running.isHidden()  # the same as the ✕: out of sight, the update goes on
+    assert running.is_active
+    still_running = (
+        "Still running in the background",
+        "Choose Open current run in the tray to bring the window back.",
+    )
+    assert still_running in sent_messages
     running.shutdown()
 
     done = RunWindow(
@@ -303,6 +311,99 @@ def test_escape_closes_only_when_finished(qapp, qtbot, tmp_path) -> None:  # noq
     qtbot.waitUntil(lambda: done._returncode is not None, timeout=5000)
     QTest.keyClick(done, Qt.Key.Key_Escape)
     assert not done.isVisible()
+
+
+def test_escape_stays_with_a_pending_question(
+    qapp, qtbot, tmp_path, monkeypatch  # noqa: ANN001
+) -> None:
+    """A question waiting for an answer keeps the window; Esc must not hide it."""
+    from PySide6.QtCore import Qt
+    from PySide6.QtTest import QTest
+
+    from uptray.core.topgrade_session import PromptRequest
+
+    window = _running_window(qtbot, tmp_path)
+    monkeypatch.setattr(window, "confirm_stop", lambda: False)
+    window._on_session_event(
+        PromptRequest(question="Replace firefox with the newer version? [Y/n] ")
+    )
+
+    QTest.keyClick(window, Qt.Key.Key_Escape)
+
+    assert not window.isHidden()
+    window.shutdown()
+
+
+def _footer_buttons(window: RunWindow) -> list:  # noqa: ANN201
+    """The footer's visible buttons from left to right."""
+    from PySide6.QtCore import QPoint
+
+    buttons = [
+        button
+        for button in (
+            window._btn_cancel,
+            window._btn_try_again,
+            window._btn_run_real,
+            window._btn_hide,
+            window._btn_close,
+        )
+        if not button.isHidden()
+    ]
+    return sorted(buttons, key=lambda button: button.mapTo(window, QPoint(0, 0)).x())
+
+
+def test_footer_keeps_its_slots(qapp, qtbot, tmp_path, monkeypatch) -> None:  # noqa: ANN001
+    """Stop keeps the left and Close the right; only what they may do changes."""
+    from PySide6.QtCore import QPoint
+
+    window = _running_window(qtbot, tmp_path)
+    running = _footer_buttons(window)
+    assert [button.text() for button in running] == ["Stop update", "Hide to tray", "Close"]
+    assert running[0] is window._btn_cancel
+    assert running[-1] is window._btn_close
+    assert not window._btn_close.isEnabled()  # a running update can only be hidden
+    close_x = running[-1].mapTo(window, QPoint(0, 0)).x()
+
+    monkeypatch.setattr(window, "confirm_stop", lambda: True)
+    window._cancel()
+    qtbot.waitUntil(lambda: window._returncode is not None, timeout=5000)
+
+    stopped = _footer_buttons(window)
+    assert [button.text() for button in stopped] == ["Try again", "Close"]
+    assert stopped[-1] is window._btn_close
+    assert window._btn_close.isEnabled()
+    assert stopped[-1].mapTo(window, QPoint(0, 0)).x() == close_x
+    window.close()
+
+
+def test_stopping_a_preview_asks_nothing(qapp, qtbot, tmp_path, monkeypatch) -> None:  # noqa: ANN001
+    """A preview changes nothing on the system, so stopping it is not confirmed."""
+    from PySide6.QtWidgets import QMessageBox
+
+    asked: list[str] = []
+
+    def refuse(*args: object, **_kwargs: object) -> QMessageBox.StandardButton:
+        asked.append(str(args[1]))
+        return QMessageBox.StandardButton.No
+
+    monkeypatch.setattr(QMessageBox, "question", refuse)
+    window = RunWindow(
+        Config(run_mode="simple"),
+        command=_slow_command(tmp_path),
+        extra_args=["--dry-run"],
+        on_run_for_real=lambda: None,
+        runs_dir=tmp_path / "runs",
+    )
+    window.show()
+    qtbot.waitUntil(lambda: window._current_step == "Slow", timeout=5000)
+    assert window._btn_cancel.text() == "Stop preview"
+
+    window._btn_cancel.click()
+
+    assert asked == []
+    qtbot.waitUntil(lambda: window._returncode is not None, timeout=5000)
+    assert window.monitor_status == "Preview cancelled"
+    window.close()
 
 
 def test_hidden_window_notifies_once_on_finish(
