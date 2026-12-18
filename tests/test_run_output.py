@@ -1,8 +1,8 @@
-"""Use the terminal protocol from rustup without running an updater."""
+"""Replay terminal output without running an updater."""
 
 import pytest
 
-from uptray.gui.run_output import RunOutput
+from uptray.gui.run_output import OutputActivity, RunOutput
 
 
 def _component(name: str, status: str) -> str:
@@ -29,3 +29,30 @@ def test_normal_terminal_bytes_and_incomplete_prompt_survive() -> None:
     data = "\r\x1b[1m" + "x" * 8192
     assert output.feed(data) == data
     assert not output.pending
+
+
+@pytest.mark.parametrize("size", [1, 2, 7, 4096])
+def test_spinner_and_control_sequences_are_idle_across_reads(size: int) -> None:
+    data = "".join(f"\x1b[1G\x1b[0K{frame}" for frame in "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏-\\|/")
+    data += "\r\n\t\b \x1b[?25l\x1b[2K\x1b[0m\x1b[?25h\x1b(B"
+    data += "\x1b]0;Topgrade - npm\a\x1b]7501;state=working:progress=35:app=topgrade\x1b\\"
+    data += "\x9b1G\x9d0;title\x9c"
+    activity = OutputActivity()
+    for i in range(0, len(data), size):
+        assert not activity.feed(data[i:i + size])
+    assert activity.feed("next line")
+
+
+def test_real_text_between_redraws_counts_even_without_a_newline() -> None:
+    activity = OutputActivity()
+    assert activity.feed("⠋\x1b[1G\x1b[0K\x1b[33mnpm warn\x1b[")
+    assert not activity.feed("0m\r⠙")
+    assert activity.feed("\r42%")
+    assert activity.feed("⠹\x1b]0;title\x1b\\更新中⠸")
+    assert activity.feed("?")
+
+
+def test_unfinished_control_string_recovers_at_line_boundary() -> None:
+    activity = OutputActivity()
+    assert not activity.feed("\x1b]0;" + "x" * 16384)
+    assert activity.feed("\r\nInstalling")
