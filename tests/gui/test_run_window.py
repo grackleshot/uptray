@@ -93,7 +93,9 @@ def test_successful_and_cancelled_runs_do_not_offer_diagnose(
     assert window._btn_diagnose.isHidden()
     qtbot.waitUntil(lambda: window._current_step == "Slow", timeout=5000)
     window._cancel()
+    assert window.windowTitle() == "Stopping the update — Uptray"
     qtbot.waitUntil(lambda: window._returncode is not None)
+    assert window.windowTitle() == "Update cancelled — Uptray"
     assert window._btn_diagnose.isHidden()
     window.shutdown()
 
@@ -731,6 +733,7 @@ def test_hidden_retry_restores_window_and_keyboard_answers_original_child(
     window._tick()
     assert window.isVisible()
     assert window.monitor_status == "Waiting for your answer · Flatpak"
+    assert window.windowTitle() == "Waiting for your answer — Uptray"
     assert window._prompt_label.text() == "Retry the Flatpak step?"
     assert "remote repository" in window._prompt_detail.text()
     assert window.focusWidget() is window._btn_retry
@@ -977,6 +980,58 @@ def test_same_scope_estimate_and_slow_hint(qapp, qtbot, tmp_path: Path) -> None:
         assert "usually 20s, now " in window._subtitle_label.text()
         assert "about 1 min left" in window.monitor_status
         window._on_session_event(StepEvent("Slow", "ended", duration_s=45))
-        assert "45s" in window._step_items["Slow"].text()
+        assert window._step_items["Slow"].text() == "Slow\nEnded · 45s"
+        window._on_session_event(StepEvent("Firmware", "skipped", duration_s=0.0))
+        assert window._step_items["Firmware"].text() == "Firmware\nSkipped"  # "0s" is noise
     finally:
         window.shutdown()
+
+
+def test_subtitle_counts_steps_and_the_title_names_the_state(qapp, qtbot, tmp_path) -> None:  # noqa: ANN001
+    """"Step 3" said how far in, not how many were done; the title never changed."""
+    from uptray.core.topgrade_session import StepEvent
+
+    window = _running_window(qtbot, tmp_path)
+    try:
+        # The first step is the whole story, so the subtitle says no more than before.
+        assert window._subtitle_label.text() == "Step 1 · In progress"
+        assert window.windowTitle() == "Updating your computer — Uptray"
+
+        window._on_session_event(StepEvent("Slow", "ended"))
+        window._on_session_event(StepEvent("Second", "running"))
+        assert window._subtitle_label.text() == "Step 2 · 1 done · 1 running"
+
+        window._on_session_event(StepEvent("Second", "failed"))
+        window._on_session_event(StepEvent("Third", "running"))
+        assert window._subtitle_label.text() == "Step 3 · 1 done · 1 running · 1 failed"
+    finally:
+        window.shutdown()
+
+
+def test_window_title_names_how_the_run_ended(qapp, qtbot, tmp_path) -> None:  # noqa: ANN001
+    """The taskbar entry says the state, so a window behind others can be found by it."""
+    failed = RunWindow(
+        Config(run_mode="simple"),
+        command=_fake_command(tmp_path, fail=True),
+        runs_dir=tmp_path / "runs",
+    )
+    qtbot.waitUntil(lambda: failed._returncode is not None, timeout=5000)
+    assert failed.windowTitle() == "Update failed — Uptray"
+    failed.close()
+
+    done = RunWindow(
+        Config(run_mode="simple"), command=_fake_command(tmp_path), runs_dir=tmp_path / "runs"
+    )
+    qtbot.waitUntil(lambda: done._returncode is not None, timeout=5000)
+    assert done.windowTitle() == "Update complete — Uptray"
+    done.close()
+
+    preview = RunWindow(
+        Config(run_mode="simple"),
+        command=_fake_command(tmp_path),
+        extra_args=["--dry-run"],
+        runs_dir=tmp_path / "runs",
+    )
+    qtbot.waitUntil(lambda: preview._returncode is not None, timeout=5000)
+    assert preview.windowTitle() == "Preview complete — Uptray"
+    preview.close()

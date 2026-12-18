@@ -607,7 +607,15 @@ class RunWindow(QMainWindow):
             self._elapsed = int(time.monotonic() - self._started_at)
         self._elapsed_label.setText(_format_elapsed(self._elapsed))
 
-    def _set_state(self, kind: str, title: str, detail: str, *, status: str | None = None) -> None:
+    def _set_state(
+        self,
+        kind: str,
+        title: str,
+        detail: str,
+        *,
+        status: str | None = None,
+        window: str | None = None,
+    ) -> None:
         if kind != self._state_kind:
             self._state_kind = kind
             self._state_icon.setPixmap(status_pixmap(kind, ICON_LG))
@@ -616,15 +624,41 @@ class RunWindow(QMainWindow):
         if detail != self._subtitle_label.text():
             self._subtitle_label.setText(detail)
             self._subtitle_label.setVisible(bool(detail))
+        # The window title names the state first, so a window behind others can
+        # be found by it in the taskbar: "Needs your answer — Uptray".
+        window_title = f"{window or title} — Uptray"
+        if window_title != self.windowTitle():
+            self.setWindowTitle(window_title)
         compact = _bounded(status or title, 90)
         if compact != self._monitor_status:
             self._monitor_status = compact
             self.monitor_status_changed.emit(compact)
 
+    def _step_counts(self) -> str:
+        """Say how many steps finished and how many are running, as "2 done · 1 running".
+
+        There is no known total, so the counts are what can honestly be said.
+        While the first step is the whole story, the subtitle says less.
+        """
+        states = [event.status for event in self._steps.values()]
+        done = states.count("ended") + states.count("succeeded")
+        running = states.count("running")
+        failed = states.count("failed")
+        if not (done or failed) and running == 1:
+            return ""
+        parts = []
+        if done:
+            parts.append(f"{done} done")
+        parts.append(f"{running} running" if running else "none running")
+        if failed:
+            parts.append(f"{failed} failed")
+        return " · ".join(parts)
+
     def _refresh_subtitle(self) -> None:
         if not self.is_active or self._cancelling or self._decision is not None:
             return
-        title = "Previewing changes" if self._is_dry_run else "Updating your computer…"
+        run_title = "Previewing changes" if self._is_dry_run else "Updating your computer"
+        title = f"{run_title}…" if not self._is_dry_run else run_title
         status = "Previewing changes" if self._is_dry_run else "Updating"
         detail = "Starting Topgrade…" if not self._step_order else "Running Topgrade…"
         remaining = sum(
@@ -634,10 +668,11 @@ class RunWindow(QMainWindow):
             step = _bounded(self._current_step, 100)
             ordinal = self._step_order.index(self._current_step) + 1
             status = f"{status} · {step}"
+            counts = self._step_counts()
             if self._is_dry_run:
-                detail = f"Step {ordinal} · {step}"
+                detail = f"Step {ordinal} · {step}" + (f" · {counts}" if counts else "")
             else:
-                title, detail = step, f"Step {ordinal} · In progress"
+                title, detail = step, f"Step {ordinal} · {counts or 'In progress'}"
             elapsed = time.monotonic() - self._step_started
             expected = self._medians.get(self._current_step)
             if expected is not None:
@@ -652,7 +687,7 @@ class RunWindow(QMainWindow):
             estimate = f"about {_duration_label(max(1, remaining), approximate=True)} left"
             detail += f" · {estimate}"
             status = f"{status[:60]} · {estimate}"
-        self._set_state("running", title, detail, status=status)
+        self._set_state("running", title, detail, status=status, window=run_title)
 
     def _track_percentage(self, event: StepEvent) -> None:
         """Follow the running step's percentages so the bar only shows real progress.
@@ -805,7 +840,8 @@ class RunWindow(QMainWindow):
             self._step_items[name] = item
             self._step_list.addItem(item)
             self._step_list.scrollToBottom()
-        if step.duration_s is not None:
+        # How long a step took is worth a word once it ended; a skipped one ran for nothing.
+        if step.duration_s is not None and step.status in ("ended", "succeeded", "failed"):
             word += f" · {_duration_label(step.duration_s)}"
         item.setText(f"{name}\n{word}")
         item.setIcon(status_pixmap(icon_kind, ICON_SM))
@@ -1040,7 +1076,7 @@ class RunWindow(QMainWindow):
             self._askpass_requests.clear()
             self._prompt_in_terminal = False
             self._render_decision()
-            self._set_state("warning", "Stopping Topgrade…", "")
+            self._set_state("warning", "Stopping Topgrade…", "", window="Stopping the update")
             self._btn_cancel.setEnabled(False)
             self._session.cancel()
 
