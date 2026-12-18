@@ -84,8 +84,13 @@ _MAX_REASON_LENGTH = 8192
 _RETRY_RE = re.compile(re.escape(RETRY_PROMPT))
 # Interactive yes/no prompts use the [Y/n] bracket convention (topgrade child
 # commands: paru, pacdiff, maintainer scripts, ...). Anything between the
-# brackets may decorate y/n (e.g. [yes/no], [Y/n/?]).
-_PROMPT_RE = re.compile(r"\[[^\]]*[Yy][^\]]*/[^\]]*[Nn][^\]]*\]")
+# brackets may decorate y/n (e.g. [yes/no], [y/N/?]). _yes_no_prompt() finds
+# them: the same test as one pattern, \[[^\]]*[Yy][^\]]*/[^\]]*[Nn][^\]]*\],
+# backtracks over every y, / and n between a "[" and the next "]".
+_YES_RE = re.compile(r"[Yy]")
+_NO_RE = re.compile(r"[Nn]")
+# Characters of an unterminated line that are kept for the prompt checks.
+_MAX_DANGLING = 4096
 # Prompts that need a typed answer, matched only on a line still awaiting input:
 # pacdiff "...: [v/s/r/o/q]", pacman "Enter a number (default=1):", paru/yay "==>".
 _MENU_RE = re.compile(r"\[(?:\w+/)+\w+\]\s*:?$|Enter a (?:selection|number)\b.*:$|^==>$")
@@ -302,6 +307,11 @@ def parse_topgrade_chunk(state: _ParserState, chunk: str) -> list[SessionEvent]:
     # CR redraws are complete display updates too. CRLF (even when split
     # across reads) must not concatenate successive percentages into one line.
     *lines, state.buffer = re.split(r"\r\n?|\n", state.buffer + chunk)
+    if len(state.buffer) > _MAX_DANGLING:
+        # A line this long is a screen redraw or a dump, not a prompt. Every
+        # check below reads the whole unterminated line again on each chunk, so
+        # keep only its end, where a prompt would be.
+        state.buffer = state.buffer[-_MAX_DANGLING:]
     for line in lines:
         events.extend(_parse_line(state, line))
 
@@ -371,9 +381,9 @@ def _dangling_prompt(state: _ParserState, text: str) -> tuple[str | None, bool]:
     """Return (question, free_text) when *text* is a prompt awaiting input."""
     if not text:
         return None, False
-    match = _PROMPT_RE.search(text)
-    if match is not None:  # yes/no wins over menu syntax
-        return (None, False) if _prompt_answer_tail(text, match) else (text, False)
+    span = _yes_no_prompt(text)
+    if span is not None:  # yes/no wins over menu syntax
+        return (None, False) if _prompt_answer_tail(text, span) else (text, False)
     if _MENU_RE.search(text):
         # A bare "==>" (paru/yay) only makes sense with the menu line above it.
         if text == "==>" and state.last_line:
@@ -382,12 +392,33 @@ def _dangling_prompt(state: _ParserState, text: str) -> tuple[str | None, bool]:
     return None, False
 
 
-def _prompt_answer_tail(line: str, match: re.Match[str]) -> str:
+def _yes_no_prompt(text: str) -> tuple[int, int] | None:
+    """Span of the first bracket that offers a yes/no choice, [Y/n], [yes/no], ...
+
+    A y, then a slash, then an n, all before the bracket closes. The scan is
+    linear in the text for each "[": the regex it replaces took minutes on the
+    prose an agent prints after one unclosed bracket.
+    """
+    start = text.find("[")
+    while start != -1:
+        end = text.find("]", start + 1)
+        if end == -1:
+            return None
+        yes = _YES_RE.search(text, start + 1, end)
+        if yes is not None:
+            slash = text.find("/", yes.end(), end)
+            if slash != -1 and _NO_RE.search(text, slash + 1, end) is not None:
+                return start, end + 1
+        start = text.find("[", start + 1)
+    return None
+
+
+def _prompt_answer_tail(line: str, span: tuple[int, int]) -> str:
     """Return meaningful text after a prompt bracket (an echoed answer).
 
     Trailing prompt decoration (a lone colon) does not count as an answer.
     """
-    return line[match.end() :].strip().rstrip(":").strip()
+    return line[span[1] :].strip().rstrip(":").strip()
 
 
 def _parse_line(state: _ParserState, raw_line: str) -> list[SessionEvent]:
@@ -475,10 +506,10 @@ def _parse_line(state: _ParserState, raw_line: str) -> list[SessionEvent]:
         ))
         return events
 
-    prompt_match = _PROMPT_RE.search(line)
-    if prompt_match is not None:
+    prompt_span = _yes_no_prompt(line)
+    if prompt_span is not None:
         state.diagnostic_step = None
-        if _prompt_answer_tail(line, prompt_match):
+        if _prompt_answer_tail(line, prompt_span):
             # Answer echoed on the prompt line: consumed, not a new question.
             return events
         if line != state.last_prompt:
@@ -514,7 +545,11 @@ def _parse_result(state: _ParserState, result: re.Match[str], line: str) -> Step
 
 
 class TopgradeSession:
-    """Run a command on a PTY, tee output to a log, and emit parsed events."""
+    """Run a command on a PTY, tee output to a log, and emit parsed events.
+
+    With ``parse_output`` off only the raw output and the finish are emitted,
+    for a program whose output is not topgrade's, such as an agent's terminal.
+    """
 
     def __init__(
         self,
@@ -525,6 +560,7 @@ class TopgradeSession:
         env: dict[str, str] | None = None,
         runs_dir: Path | None = None,
         enable_askpass: bool = True,
+        parse_output: bool = True,
         on_event: Callable[[SessionEvent], None] | None = None,
         extra_args: Sequence[str] = (),
     ) -> None:
@@ -562,7 +598,7 @@ class TopgradeSession:
         self._retried_or_failed: set[str] = set()
         self._step_starts: dict[str, float] = {}
         self._step_durations: dict[str, float] = {}
-        self._parsing_enabled = True
+        self._parsing_enabled = parse_output
         self._returncode: int | None = None
         self._cancelled = False
         self._waiting_retry = False

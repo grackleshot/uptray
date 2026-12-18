@@ -129,6 +129,10 @@ class DiagnosePanel(QFrame):
             # Kept apart so diagnose transcripts never show up as update runs.
             runs_dir=self._runs_dir / "agents",
             enable_askpass=False,
+            # An agent's terminal is not a topgrade transcript: it redraws the
+            # screen without ending a line, and reading it for prompts froze the
+            # whole app once that line had grown long enough.
+            parse_output=False,
             on_event=self.agent_event.emit,
         )
         try:
