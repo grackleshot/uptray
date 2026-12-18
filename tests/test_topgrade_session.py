@@ -1140,3 +1140,22 @@ def test_interrupt_rechecks_direct_version_child_and_only_signals_its_pidfd(
     args.write_bytes(b"/usr/local/bin/antigravity\0--version\0")
     assert session.version_probe(interrupt_pid=200) == 200
     assert [sig for _, sig in sent] == [signal.SIGINT]
+
+
+def test_summary_prefers_exact_headings_and_preserves_summary_only_steps() -> None:
+    state = _ParserState()
+    parse_topgrade_chunk(
+        state,
+        "── Firmware upgrades ──\n── Firmware ──\n── Summary ──\nFirmware: OK\nnpm: FAILED\n",
+    )
+    assert state.steps == {"Firmware upgrades": "ended", "Firmware": "succeeded", "npm": "failed"}
+
+
+def test_progress_heading_and_summary_share_one_step() -> None:
+    state = _ParserState()
+    parse_topgrade_chunk(
+        state, "\x1b]7501;state=working:progress=37:msg=UnVubmluZyBzdGVwIGNhcmdv:app=topgrade\a",
+    )
+    assert parse_idle(state) == [StepEvent("Cargo", "running")]
+    parse_topgrade_chunk(state, "\r\n── Cargo ──\n── Summary ──\ncargo: OK\n")
+    assert state.steps == {"Cargo": "succeeded"}

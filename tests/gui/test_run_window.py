@@ -1135,7 +1135,7 @@ def test_growing_failure_report_appears_once_in_activity(qapp, tmp_path) -> None
     text = window._activity.toPlainText()
     assert text.count("Flatpak failed") == 1
     assert text.count("exit status: 1") == 1
-    assert "System update completed" in text
+    assert "System update succeeded" in text
     window.close()
 
 
@@ -1272,7 +1272,7 @@ def test_same_scope_estimate_and_slow_hint(qapp, qtbot, tmp_path: Path) -> None:
         assert "usually 20s, now " in window._subtitle_label.text()
         assert "about 1 min left" in window.monitor_status
         window._on_session_event(StepEvent("Slow", "ended", duration_s=45))
-        assert window._step_items["Slow"].text() == "Slow\nUnconfirmed · 45s"
+        assert window._step_items["Slow"].text() == "Slow\nCompleted · 45s"
         window._on_session_event(StepEvent("Firmware", "skipped", duration_s=0.0))
         assert window._step_items["Firmware"].text() == "Firmware\nSkipped"  # "0s" is noise
     finally:
@@ -1291,11 +1291,11 @@ def test_subtitle_counts_steps_and_the_title_names_the_state(qapp, qtbot, tmp_pa
 
         window._on_session_event(StepEvent("Slow", "ended"))
         window._on_session_event(StepEvent("Second", "running"))
-        assert window._subtitle_label.text() == "Step 2 · 1 done · 1 running"
+        assert window._subtitle_label.text() == "Step 2 · 1 completed · 1 running"
 
         window._on_session_event(StepEvent("Second", "failed"))
         window._on_session_event(StepEvent("Third", "running"))
-        assert window._subtitle_label.text() == "Step 3 · 1 done · 1 running · 1 failed"
+        assert window._subtitle_label.text() == "Step 3 · 1 completed · 1 running · 1 failed"
     finally:
         window.shutdown()
 
@@ -1471,35 +1471,72 @@ def test_the_borderless_views_draw_their_own_focus_ring(qapp, qtbot, tmp_path) -
         window.shutdown()
 
 
-def test_a_step_topgrade_moved_on_from_is_unconfirmed(qapp, qtbot, tmp_path) -> None:
-    """"Done" would claim an outcome Topgrade never gave; the run history says Unconfirmed."""
-    from PySide6.QtGui import QImage
-
+@pytest.mark.parametrize("code, cancelled", [(0, False), (1, False), (143, True)])
+def test_unconfirmed_is_reserved_for_missing_results_after_exit(
+    qapp, qtbot, tmp_path, code, cancelled,
+) -> None:
     from uptray.core.topgrade_session import SessionFinished, StepEvent
     from uptray.gui.icons import status_pixmap
 
-    def mark(name: str) -> QImage:
-        return window._step_items[name].icon().pixmap(16, 16).toImage()
-
     window = _running_window(qtbot, tmp_path)
     try:
+        window._on_session_event(StepEvent("Slow", "ended", duration_s=45))
         window._on_session_event(StepEvent("Second", "running"))
-        window._on_session_event(StepEvent("Slow", "ended"))
+        item = window._step_items["Slow"]
+        assert item.text() == "Slow\nCompleted · 45s"
+        assert "Waiting for Topgrade" in item.toolTip()
+        mark = item.icon().pixmap(16, 16).toImage()
+        assert mark == status_pixmap("completed", 16).toImage()
+        for kind in ("done", "unconfirmed", "skipped", "pending"):
+            assert mark != status_pixmap(kind, 16).toImage()
+        assert "Slow completed" in window._activity.toPlainText()
+        assert "unconfirmed" not in window._activity.toPlainText().lower()
 
-        assert window._step_items["Slow"].text() == "Slow\nUnconfirmed"
-        assert mark("Slow") == status_pixmap("unconfirmed", 16).toImage()
-        assert mark("Slow") != status_pixmap("skipped", 16).toImage()
-        assert mark("Slow") != status_pixmap("done", 16).toImage()
-        lines = [line for _, _, line in window._activity_lines]
-        assert lines[-1] == "Slow ended (unconfirmed)"
+        window._finish(SessionFinished(
+            returncode=code, cancelled=cancelled, log_path=tmp_path / "run.log",
+        ))
 
-        # A step still open when the run ends gets the same word, not a stale "Running…".
-        window._finish(SessionFinished(returncode=0, log_path=tmp_path / "run.log"))
-
+        assert item.text() == "Slow\nUnconfirmed · 45s"
         assert window._step_items["Second"].text() == "Second\nUnconfirmed"
-        assert mark("Second") == status_pixmap("unconfirmed", 16).toImage()
+        for row in window._step_items.values():
+            assert row.icon().pixmap(16, 16).toImage() == status_pixmap("unconfirmed").toImage()
+            assert "ended without a result" in row.toolTip()
     finally:
         window.shutdown()
+
+
+def test_summary_updates_the_original_rows_and_preserves_results_on_exit(
+    qapp, qtbot, tmp_path,
+) -> None:
+    from uptray.core.topgrade_session import SessionFinished, _ParserState, parse_topgrade_chunk
+    from uptray.gui.icons import status_pixmap
+
+    window = RunWindow(Config(), command=_fake_command(tmp_path), runs_dir=tmp_path / "runs")
+    state = _ParserState()
+    try:
+        for event in parse_topgrade_chunk(
+            state, "── Firmware upgrades ──\n── Node Package Manager ──\n── Cargo ──\n"
+        ):
+            window._on_session_event(event)
+        firmware = window._step_items["Firmware upgrades"]
+        npm = window._step_items["Node Package Manager"]
+        assert firmware.text().endswith("Completed")
+        assert npm.text().endswith("Completed")
+
+        for event in parse_topgrade_chunk(
+            state, "── Summary ──\nFirmware: OK\nnpm: FAILED: offline\ncargo: SKIPPED\n"
+        ):
+            window._on_session_event(event)
+        assert firmware.text() == "Firmware upgrades\nSucceeded"
+        assert npm.text() == "Node Package Manager\nFailed"
+        assert "offline" in npm.toolTip()
+        assert window._step_list.count() == 3
+        window._finish(SessionFinished(returncode=1, log_path=tmp_path / "run.log"))
+        assert firmware.icon().pixmap(16, 16).toImage() == status_pixmap("done").toImage()
+        assert npm.icon().pixmap(16, 16).toImage() == status_pixmap("failed").toImage()
+        assert window._step_items["Cargo"].text() == "Cargo\nSkipped"
+    finally:
+        window.close()
 
 
 def test_quiet_run_alert_uses_raw_output_and_can_snooze(
