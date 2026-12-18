@@ -1681,7 +1681,8 @@ def test_npm_redraws_do_not_delay_or_dismiss_the_quiet_alert(
     from uptray.gui import run_window
 
     window = _running_window(qtbot, tmp_path)
-    now = window._last_output
+    # Start on a whole second so a 300s advance cannot round down to 299.999…
+    now = round(window._last_output)
     monkeypatch.setattr(run_window, "time", SimpleNamespace(monotonic=lambda: now))
     written = []
     monkeypatch.setattr(window._term, "write", written.append)
