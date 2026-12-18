@@ -26,6 +26,8 @@ _TOKEN_NAMES = (
     "muted",
     "accent",
     "accent_text",
+    "accent_hover",
+    "accent_pressed",
     "success",
     "success_bg",
     "danger",
@@ -43,6 +45,9 @@ _LIGHT: Mapping[str, str] = {
     "muted": "#66707b",
     "accent": "#2f6fdb",
     "accent_text": "#ffffff",
+    # The primary button answers the pointer: a shade deeper on hover, two on press.
+    "accent_hover": "#2a63c9",
+    "accent_pressed": "#1f4fa6",
     "success": "#1a7f4b",
     "success_bg": "#e6f4ec",
     "danger": "#c93c37",
@@ -61,6 +66,9 @@ _DARK: Mapping[str, str] = {
     "accent": "#5b93ea",
     # Dark ink on the lighter dark-theme accent keeps AA contrast (>= 4.5:1).
     "accent_text": "#101828",
+    # On a dark window the primary button goes lighter on hover, deeper on press.
+    "accent_hover": "#6ea1ee",
+    "accent_pressed": "#4a82db",
     "success": "#46b881",
     "success_bg": "#1e2c24",
     "danger": "#e56762",
@@ -174,11 +182,12 @@ def _build_qss(tokens: Mapping[str, str]) -> str:
         font-weight: 600;
     }}
     QPushButton[class="primary"]:hover {{
-        background: {t['accent']};
-        border-color: {t['accent']};
+        background: {t['accent_hover']};
+        border-color: {t['accent_hover']};
     }}
     QPushButton[class="primary"]:pressed {{
-        background: {t['accent']};
+        background: {t['accent_pressed']};
+        border-color: {t['accent_pressed']};
     }}
     QPushButton[class="primary"]:disabled {{
         background: {t['card2']};
