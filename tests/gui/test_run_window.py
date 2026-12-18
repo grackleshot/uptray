@@ -792,10 +792,81 @@ def test_simple_monitor_keeps_wrapped_activity_and_prompt_available(
     assert window._elapsed_label.isVisible()
     assert window._activity.isVisible()
     assert "see the end" in window._activity.toPlainText()
-    assert window._activity.document().firstBlock().layout().lineCount() > 1
+    block = window._activity.document().firstBlock()
+    while "see the end" not in block.text():
+        block = block.next()
+    assert block.layout().lineCount() > 1
     assert window._activity.horizontalScrollBar().maximum() == 0
     assert window._btn_prompt_yes is window.focusWidget()
     window.shutdown()
+
+
+def test_activity_reads_oldest_first_and_follows_the_newest_line(qapp, qtbot, tmp_path) -> None:  # noqa: ANN001
+    """The feed read newest first while the Verbose terminal reads oldest first."""
+    from uptray.core.topgrade_session import StepEvent
+
+    window = _running_window(qtbot, tmp_path)
+    try:
+        window._on_session_event(StepEvent("Slow", "running", latest_line="first thing"))
+        window._on_session_event(StepEvent("Slow", "running", latest_line="second thing"))
+        window._on_session_event(StepEvent("Slow", "running", latest_line="third thing"))
+        text = window._activity.toPlainText()
+        assert text.index("first thing") < text.index("second thing") < text.index("third thing")
+
+        bar = window._activity.verticalScrollBar()
+        assert bar.value() == bar.maximum()  # carried along to the newest line
+
+        bar.setValue(0)  # the reader went back to look at something
+        window._on_session_event(StepEvent("Slow", "running", latest_line="fourth thing"))
+        assert bar.value() == 0  # and is left where they are
+    finally:
+        window.shutdown()
+
+
+def test_activity_drops_lines_that_only_show_progress(qapp, qtbot, tmp_path) -> None:  # noqa: ANN001
+    """"43%" and a bar of hashes are a redraw, not news."""
+    from uptray.core.topgrade_session import StepEvent
+
+    window = _running_window(qtbot, tmp_path)
+    try:
+        for noise in ("43%", "[############] 100%", "────────", ""):
+            window._on_session_event(StepEvent("Slow", "running", latest_line=noise))
+        assert [line for _, _, line in window._activity_lines] == ["Started Slow"]
+
+        window._on_session_event(
+            StepEvent("Slow", "running", latest_line="Downloading firefox 45%")
+        )
+        assert "Downloading firefox 45%" in window._activity.toPlainText()
+    finally:
+        window.shutdown()
+
+
+def test_a_progress_line_replaces_itself_and_columns_get_a_monospace_font(
+    qapp, qtbot, tmp_path
+) -> None:  # noqa: ANN001
+    """Per-file download lines moved the feed along; a package table lost its columns."""
+    from PySide6.QtGui import QFontDatabase, QTextDocument
+
+    from uptray.core.topgrade_session import StepEvent
+
+    window = _running_window(qtbot, tmp_path)
+    try:
+        first = "Downloading firefox   45%   12.3 MiB/s   00:12"
+        window._on_session_event(StepEvent("Slow", "running", latest_line=first))
+        second = "Downloading firefox   80%   9.8 MiB/s   00:03"
+        window._on_session_event(StepEvent("Slow", "running", latest_line=second))
+        text = window._activity.toPlainText()
+        assert text.count("Downloading firefox") == 1 and "80%" in text  # one line, moved on
+
+        table = "org.videolan.VLC   stable   u   r   3.0.20   3.0.21   <   1.2 MB"
+        window._on_session_event(StepEvent("Slow", "running", latest_line=table))
+        assert "Downloading firefox" in window._activity.toPlainText()  # a table row stays too
+        document: QTextDocument = window._activity.document()
+        fixed = QFontDatabase.systemFont(QFontDatabase.SystemFont.FixedFont).family()
+        assert document.find(table).charFormat().fontFamilies() == [fixed]
+        assert document.find("Started Slow").charFormat().fontFamilies() != [fixed]
+    finally:
+        window.shutdown()
 
 
 @pytest.mark.parametrize(

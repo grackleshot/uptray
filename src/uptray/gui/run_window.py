@@ -10,7 +10,16 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from PySide6.QtCore import QSize, Qt, QTimer, Signal
-from PySide6.QtGui import QCloseEvent, QKeyEvent, QKeySequence, QResizeEvent, QShowEvent
+from PySide6.QtGui import (
+    QCloseEvent,
+    QFontDatabase,
+    QKeyEvent,
+    QKeySequence,
+    QResizeEvent,
+    QShowEvent,
+    QTextCharFormat,
+    QTextCursor,
+)
 from PySide6.QtWidgets import (
     QButtonGroup,
     QFrame,
@@ -80,6 +89,31 @@ _ACTIVITY_LINES = 6
 _ACTIVITY_CHARS = 1000
 _PERCENTAGE = re.compile(r"(?<![\d.])(100|[1-9]?\d)(?:\.\d+)?\s*%")
 _STEP_SEPARATOR = re.compile(r"^(?:─{2,}|―{2,}|-{3,})")
+# What a line may be made of and still say nothing: a percentage, a bar of
+# hashes or dashes, or punctuation.
+_FILLER = re.compile(
+    rf"{_PERCENTAGE.pattern}|[#=*_.]{{2,}}|-{{2,}}|[\s()\[\]<>|/\\+:,~─]+"
+)
+_NUMBER = re.compile(r"\d+(?:\.\d+)?")
+# Two or more spaces inside a line: it was laid out in columns.
+_COLUMNS = re.compile(r"\S {2,}\S")
+
+
+def _informative(line: str) -> str:
+    """Return the line when it says something, or "" when it is only a progress indicator.
+
+    A bare "43%", a bar of hashes or a step's heading is no news.
+    """
+    stripped = line.strip()
+    if not stripped or _STEP_SEPARATOR.match(stripped):
+        return ""
+    remainder = _FILLER.sub("", stripped)
+    return "" if not remainder or remainder.isdigit() else stripped
+
+
+def _is_columnar(line: str) -> bool:
+    """Tell whether a line comes in columns, which only a monospace font keeps aligned."""
+    return any(_COLUMNS.search(part) for part in line.split("\n"))
 
 _STEP_STATUS: dict[str, tuple[str, str]] = {
     "pending": ("pending", "Waiting"),
@@ -174,7 +208,12 @@ class RunWindow(QMainWindow):
         self._log_path: Path | None = None
         self._elapsed = 0
         self._started_at: float | None = None
+        # Oldest first, like the Verbose terminal; _render_activity writes them in order.
         self._activity_lines: deque[tuple[str, str, str]] = deque(maxlen=_ACTIVITY_LINES)
+        self._mono_format = QTextCharFormat()
+        self._mono_format.setFontFamilies(
+            [QFontDatabase.systemFont(QFontDatabase.SystemFont.FixedFont).family()]
+        )
         self._pty_prompt: PromptRequest | RetryPrompt | None = None
         self._announced_pty_prompt = False
         self._askpass_requests: deque[AskpassRequest] = deque()
@@ -231,6 +270,7 @@ class RunWindow(QMainWindow):
         layout.addWidget(self._warning_label)
 
         body = self._build_body(tokens)
+        self._mono_format.setFontPointSize(self._activity.font().pointSizeF())
         self._diagnose = DiagnosePanel(cfg, self._runs_dir, self._diagnose_prompt)
         self._splitter = QSplitter(Qt.Orientation.Vertical)
         self._splitter.addWidget(body)
@@ -791,33 +831,57 @@ class RunWindow(QMainWindow):
         elif event.status == "failed":
             text = f"{event.name} failed" + (f": {event.reason}" if event.reason else "")
         else:
-            text = event.reason or event.latest_line
+            text = event.reason or _informative(event.latest_line)
         if not text:
             return
         text = _bounded(text, _ACTIVITY_CHARS)
-        latest = next((line for _, step, line in self._activity_lines if step == event.name), None)
+        latest = next(
+            (line for _, step, line in reversed(self._activity_lines) if step == event.name), None
+        )
         if text == latest:  # also the Summary repeating a failure already shown
             return
         if self._activity_lines:
-            _, step, previous = self._activity_lines[0]
+            _, step, previous = self._activity_lines[-1]
             # A failure report grows a line at a time: keep only its latest form.
             growing_failure = event.status == "failed" and prior is not None and (
                 prior.status == "failed"
             )
             if step == event.name and (
                 growing_failure
+                # A progress line of the same shape as the one before it is that
+                # line moved on: files, sizes and percentages change, the line does not.
                 or (
                     _PERCENTAGE.search(text)
-                    and _PERCENTAGE.sub("%", text) == _PERCENTAGE.sub("%", previous)
+                    and _NUMBER.sub("#", text) == _NUMBER.sub("#", previous)
                 )
             ):
-                self._activity_lines.popleft()
+                self._activity_lines.pop()
         if self._started_at is not None:
             self._update_elapsed()
-        self._activity_lines.appendleft((_format_elapsed(self._elapsed), event.name, text))
-        self._activity.setPlainText(
-            "\n\n".join(f"{timestamp}   {line}" for timestamp, _, line in self._activity_lines)
-        )
+        self._activity_lines.append((_format_elapsed(self._elapsed), event.name, text))
+        self._render_activity()
+
+    def _render_activity(self) -> None:
+        """Write the feed oldest first, like the Verbose terminal, and keep the reader's place.
+
+        A reader at the newest line is carried along with it; one who scrolled
+        up to read stays where they are. Lines that come in columns, such as a
+        package table, get a monospace font so the columns line up.
+        """
+        view = self._activity
+        bar = view.verticalScrollBar()
+        where, follow = bar.value(), bar.value() >= bar.maximum()
+        cursor = QTextCursor(view.document())
+        cursor.beginEditBlock()
+        cursor.select(QTextCursor.SelectionType.Document)
+        cursor.removeSelectedText()
+        for index, (timestamp, _step, line) in enumerate(self._activity_lines):
+            if index:
+                cursor.insertText("\n\n")
+            cursor.insertText(f"{timestamp}   ")
+            cursor.insertText(line, self._mono_format if _is_columnar(line) else QTextCharFormat())
+        cursor.endEditBlock()
+        bar.setValue(bar.maximum() if follow else min(where, bar.maximum()))
 
     def _update_step_item(self, name: str) -> None:
         step = self._steps.get(name)
