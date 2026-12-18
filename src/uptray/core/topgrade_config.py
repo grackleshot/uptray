@@ -176,3 +176,38 @@ def checkers_allowed_by_only(only_steps: set[str]) -> set[str]:
 def only_restricted_checkers(only_steps: set[str]) -> set[str]:
     """Return step-backed checkers that ``misc.only`` excludes."""
     return _STEP_BACKED_CHECKERS - checkers_allowed_by_only(only_steps)
+
+
+# Heading text comes from the PTY. Never turn arbitrary output into a
+# filename, TOML value or a guess at the name of a package manager.
+_OPTIONAL_STEPS = {
+    "antigravity extensions": "antigravity",
+    "cargo": "cargo",
+    "rustup": "rustup",
+    "node package manager": "node",
+    "npm": "node",
+    "pipx": "pipx",
+    "github cli extensions": "github_cli_extensions",
+    "vscode extensions": "vscode",
+}
+
+
+def exclusion_path(heading: str) -> Path | None:
+    """Return the dedicated drop-in path for a recognized optional step."""
+    step = _OPTIONAL_STEPS.get(heading.casefold())
+    return _topgrade_d_dir() / f"uptray-disable-{step}.toml" if step else None
+
+
+def exclude_future_step(heading: str) -> Path | None:
+    """Add a single reversible exclusion. Return None if already disabled."""
+    path = exclusion_path(heading)
+    if path is None:
+        raise ValueError("Unknown optional step")
+    step = _OPTIONAL_STEPS[heading.casefold()]
+    config = load_topgrade_config()
+    if step in get_disabled_steps(config):
+        return None
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("x", encoding="utf-8") as stream:
+        stream.write(f'[misc]\ndisable = ["{step}"]\n')
+    return path

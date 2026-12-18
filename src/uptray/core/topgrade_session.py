@@ -6,6 +6,7 @@ Qt-free so the session can be unit-tested with a fake command.
 from __future__ import annotations
 
 import atexit
+import base64
 import codecs
 import contextlib
 import errno
@@ -70,6 +71,12 @@ RETRY_PROMPT = "Retry? (y)es/(N)o/(s)hell/(q)uit"
 
 _ANSI_RE = re.compile(
     r"\x1b(?:\[[0-9;?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[()][0-9A-Za-z])"
+)
+# Topgrade 18 may probe a tool before printing its step heading. The last
+# progress message in a quiet terminal tells us which probe is still running.
+_PROGRESS_RE = re.compile(
+    r"\x1b\]7501;state=working:progress=\d{1,3}:msg=([A-Za-z0-9+/=]{1,256})"
+    r":app=topgrade(?:\x07|\x1b\\)\Z"
 )
 # Step headers: "── 22:52:35 - Sudo ──────" (box) or "―― 22:52:35 - Sudo ――" (plain).
 # The timestamp is optional and never part of the step's identity.
@@ -402,11 +409,32 @@ def finish_topgrade_parse(state: _ParserState) -> list[SessionEvent]:
     return events
 
 
+def _pending_step(buffer: str) -> str | None:
+    match = _PROGRESS_RE.search(buffer)
+    if match is None:
+        return None
+    try:
+        message = base64.b64decode(match[1], validate=True).decode("utf-8")
+    except ValueError:
+        return None
+    prefix = "Running step "
+    name = message.removeprefix(prefix).strip()
+    if message.startswith(prefix) and name and name.isprintable() and name != "Summary":
+        return name
+    return None
+
+
 def parse_idle(state: _ParserState) -> list[SessionEvent]:
     """Output has paused: a dangling line that looks like a prompt is one."""
     if state.diagnostic_step is not None:
         return []
     stripped = strip_ansi(state.buffer).strip()
+    # Many skipped probes arrive back-to-back. Only use a hint when output
+    # actually pauses before a heading, never create a step for every probe.
+    if not stripped and not state.in_summary and not state.last_prompt:
+        name = _pending_step(state.buffer)
+        if name and name.casefold() != (state.current_step or "").casefold():
+            return _start_step(state, name, "")
     question, free_text = _dangling_prompt(state, stripped)
     if question is None:
         return []
@@ -467,6 +495,28 @@ def _prompt_answer_tail(line: str, span: tuple[int, int]) -> str:
     return line[span[1] :].strip().rstrip(":").strip()
 
 
+def _start_step(state: _ParserState, name: str, line: str) -> list[SessionEvent]:
+    events: list[SessionEvent] = []
+    state.diagnostic_step = None
+    state.in_summary = name == "Summary"
+    if (
+        state.current_step
+        and state.current_step != name
+        and state.steps.get(state.current_step) == "running"
+    ):
+        # Topgrade may wait until the Summary to report a failure or skip.
+        events.append(StepEvent(name=state.current_step, status="ended"))
+        state.steps[state.current_step] = "ended"
+    if state.in_summary:
+        state.current_step = None
+        return events
+    state.current_step = name
+    state.steps[name] = "running"
+    state.reported_steps.discard(name)
+    events.append(StepEvent(name=name, status="running", latest_line=line))
+    return events
+
+
 def _parse_line(state: _ParserState, raw_line: str) -> list[SessionEvent]:
     line = strip_ansi(raw_line).strip()
     if not line:
@@ -501,23 +551,7 @@ def _parse_line(state: _ParserState, raw_line: str) -> list[SessionEvent]:
     separator = _SEPARATOR_BOX_RE.search(line) or _SEPARATOR_PLAIN_RE.search(line)
     if separator is not None:
         name = separator.group("name").strip()
-        state.diagnostic_step = None
-        state.in_summary = name == "Summary"
-        if (
-            state.current_step
-            and state.current_step != name
-            and state.steps.get(state.current_step) == "running"
-        ):
-            # Topgrade may wait until the Summary to report a failure or skip.
-            events.append(StepEvent(name=state.current_step, status="ended"))
-            state.steps[state.current_step] = "ended"
-        if state.in_summary:
-            state.current_step = None
-            return events
-        state.current_step = name
-        state.steps[name] = "running"
-        state.reported_steps.discard(name)
-        events.append(StepEvent(name=name, status="running", latest_line=line))
+        events.extend(_start_step(state, name, line))
         return events
 
     result = _RESULT_RE.match(line)
@@ -841,6 +875,55 @@ class TopgradeSession:
             if reply_queue is not None:
                 with contextlib.suppress(queue.Full):
                     reply_queue.put_nowait(password)
+
+    def version_probe(self, *, interrupt_pid: int | None = None) -> int | None:
+        """Find or interrupt only Topgrade's direct Antigravity --version child.
+
+        A desktop launcher can stay open indefinitely. Never send Ctrl-C to
+        the PTY or signal the group here: both can interrupt the update itself.
+        Recheck the selection after confirmation and pin the target by pidfd.
+        """
+        root = self._pid
+        if (
+            root is None
+            or Path(self._command[0]).name != "topgrade"
+            or not self.running
+            or self._returncode is not None
+            or self._cancelled
+            or self._waiting_retry
+            or not hasattr(os, "pidfd_open")
+            or not hasattr(signal, "pidfd_send_signal")
+        ):
+            return None
+        try:
+            children = {
+                int(child)
+                for path in Path(f"/proc/{root}/task").glob("*/children")
+                for child in path.read_text().split()
+            }
+            if len(children) != 1:
+                return None
+            pid = children.pop()
+            if interrupt_pid is not None and pid != interrupt_pid:
+                return None
+            fd = os.pidfd_open(pid)
+            try:
+                proc = Path(f"/proc/{pid}")
+                argv = (proc / "cmdline").read_bytes().split(b"\0")
+                if (
+                    len(argv) != 3 or argv[1:] != [b"--version", b""]
+                    or os.path.basename(argv[0]) != b"antigravity"
+                    or (proc / "exe").readlink().name != "antigravity"
+                    or os.getsid(pid) != root or self._pid != root
+                ):
+                    return None
+                if interrupt_pid is not None:
+                    signal.pidfd_send_signal(fd, signal.SIGINT)
+                return pid
+            finally:
+                os.close(fd)
+        except (OSError, ValueError):
+            return None
 
     def cancel(self) -> None:
         """Terminate the process group: SIGTERM, then SIGKILL.

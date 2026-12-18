@@ -90,3 +90,38 @@ def test_only_steps_restrict_non_listed_checkers() -> None:
     # git is not a uptray checker, so only flatpak survives.
     assert only_restricted_checkers(only) == {"pacman", "aur", "firmware"}
 
+
+
+def test_future_step_exclusion_is_additive_and_reversible(tmp_path, monkeypatch) -> None:
+    from uptray.core.topgrade_config import exclude_future_step
+
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+    main = tmp_path / "topgrade.toml"
+    original = '# Keep this comment\n[misc]\ndisable = ["cargo"]\n'
+    main.write_text(original)
+    assert exclude_future_step("Cargo") is None
+    path = exclude_future_step("Antigravity extensions")
+    assert path == tmp_path / "topgrade.d/uptray-disable-antigravity.toml"
+    assert get_disabled_steps(load_topgrade_config()) == {"cargo", "antigravity"}
+    assert exclude_future_step("Antigravity extensions") is None
+    assert main.read_text() == original
+    path.unlink()
+    assert get_disabled_steps(load_topgrade_config()) == {"cargo"}
+
+
+def test_exclusion_never_guesses_or_overwrites(tmp_path, monkeypatch) -> None:
+    import pytest
+
+    from uptray.core.topgrade_config import exclude_future_step
+
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+    (tmp_path / "topgrade.toml").write_text("[misc]\n")
+    for unknown in ("System update", "../custom", "Unrecognized"):
+        with pytest.raises(ValueError):
+            exclude_future_step(unknown)
+    path = tmp_path / "topgrade.d/uptray-disable-rustup.toml"
+    path.parent.mkdir()
+    path.write_text("# User file\n")
+    with pytest.raises(FileExistsError):
+        exclude_future_step("rustup")
+    assert path.read_text() == "# User file\n"

@@ -1068,3 +1068,75 @@ def test_other_errors_are_not_mistaken_for_a_settings_file() -> None:
 
     assert not [event for event in events if isinstance(event, SettingsIgnored)]
 
+
+
+def test_idle_probe_names_the_real_step_before_its_heading() -> None:
+    state = _ParserState()
+    parse_topgrade_chunk(state, "―― Cargo ――\r\nOverall updated 0 packages.\r\n")
+    # A real Topgrade 18 probe can hang before it prints any visible text.
+    hint = (
+        "\x1b]7501;state=working:progress=37:msg="
+        "UnVubmluZyBzdGVwIEFudGlncmF2aXR5IGV4dGVuc2lvbnM=:app=topgrade\x1b\\"
+    )
+    parse_topgrade_chunk(state, hint[:42])
+    assert not parse_idle(state)
+    parse_topgrade_chunk(state, hint[42:])
+    assert parse_idle(state) == [
+        StepEvent("Cargo", "ended"), StepEvent("Antigravity extensions", "running")
+    ]
+    assert not parse_idle(state)
+    events = parse_topgrade_chunk(state, "Antigravity extensions failed:\r\n")
+    assert any(isinstance(e, StepEvent) and e.status == "failed" for e in events)
+
+
+def test_idle_ignores_invalid_or_superseded_progress() -> None:
+    state = _ParserState()
+    for value in ("abc", "/w==", "UnVubmluZyBzdGVwIAo="):
+        parse_topgrade_chunk(
+            state, f"\x1b]7501;state=working:progress=7:msg={value}:app=topgrade\a"
+        )
+        assert not parse_idle(state)
+    parse_topgrade_chunk(
+        state,
+        "\x1b]7501;state=working:progress=37:msg=UnVubmluZyBzdGVwIGNhcmdv:app=topgrade\a"
+        "\r\n―― Firmware ――\r\n",
+    )
+    assert not parse_idle(state)
+    assert list(state.steps) == ["Firmware"]
+
+
+def test_interrupt_rechecks_direct_version_child_and_only_signals_its_pidfd(
+    tmp_path, monkeypatch,
+) -> None:
+    import signal
+
+    session = TopgradeSession(["topgrade"], runs_dir=tmp_path)
+    monkeypatch.setattr(TopgradeSession, "running", property(lambda _: True))
+    monkeypatch.setattr(session, "_pid", 100)
+    tasks = tmp_path / "100/task/100"
+    tasks.mkdir(parents=True)
+    children = tasks / "children"
+    children.write_text("200 ")
+    child = tmp_path / "200"
+    child.mkdir()
+    (child / "exe").symlink_to("/opt/antigravity/antigravity")
+    args = child / "cmdline"
+    args.write_bytes(b"/usr/local/bin/antigravity\0--version\0")
+    monkeypatch.setattr(topgrade_session, "Path", lambda p: tmp_path / p.removeprefix("/proc/"))
+    monkeypatch.setattr(os, "getsid", lambda _: 100)
+    monkeypatch.setattr(os, "pidfd_open", lambda _: os.open(os.devnull, os.O_RDONLY), raising=False)
+    sent = []
+    monkeypatch.setattr(
+        signal, "pidfd_send_signal", lambda fd, sig: sent.append((os.fstat(fd), sig)), raising=False
+    )
+    assert session.version_probe() == 200
+    assert session.version_probe(interrupt_pid=201) is None
+    children.write_text("200 201 ")
+    assert session.version_probe(interrupt_pid=200) is None
+    children.write_text("200 ")
+    args.write_bytes(b"/usr/local/bin/antigravity\0--update-extensions\0")
+    assert session.version_probe(interrupt_pid=200) is None
+    assert not sent
+    args.write_bytes(b"/usr/local/bin/antigravity\0--version\0")
+    assert session.version_probe(interrupt_pid=200) == 200
+    assert [sig for _, sig in sent] == [signal.SIGINT]
