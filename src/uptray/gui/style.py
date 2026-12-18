@@ -22,6 +22,7 @@ _TOKEN_NAMES = (
     "card",
     "card2",
     "border",
+    "control_border",
     "text",
     "muted",
     "accent",
@@ -41,6 +42,9 @@ _LIGHT: Mapping[str, str] = {
     "card": "#ffffff",
     "card2": "#eef0f3",
     "border": "#dfe3e8",
+    # Edges of things you act on. At least 3:1 (WCAG 1.4.11) against the window
+    # and against a card; `border` stays quiet for the cards themselves.
+    "control_border": "#7f8792",
     "text": "#1c2128",
     "muted": "#66707b",
     "accent": "#2f6fdb",
@@ -61,6 +65,7 @@ _DARK: Mapping[str, str] = {
     "card": "#212429",
     "card2": "#2b2f35",
     "border": "#343940",
+    "control_border": "#6a727e",
     "text": "#e3e6ea",
     "muted": "#98a1ab",
     "accent": "#5b93ea",
@@ -140,18 +145,18 @@ def _build_qss(tokens: Mapping[str, str]) -> str:
     }}
     QTabBar::tab:hover {{
         color: {t['text']};
-        border-color: {t['border']};
+        border-color: {t['control_border']};
     }}
     /* Same padding and weight in every state, so choosing a tab moves nothing. */
     QTabBar::tab:selected {{
         background: {t['card']};
         color: {t['text']};
-        border-color: {t['border']};
+        border-color: {t['control_border']};
     }}
     QPushButton {{
         background: {t['card']};
         color: {t['text']};
-        border: 1px solid {t['border']};
+        border: 1px solid {t['control_border']};
         border-radius: 6px;
         padding: 6px 14px;
         min-height: 18px;
@@ -216,7 +221,7 @@ def _build_qss(tokens: Mapping[str, str]) -> str:
     QLineEdit, QComboBox, QSpinBox, QPlainTextEdit {{
         background: {t['card']};
         color: {t['text']};
-        border: 1px solid {t['border']};
+        border: 1px solid {t['control_border']};
         border-radius: 6px;
         padding: 5px 8px;
         min-height: 18px;
@@ -235,7 +240,7 @@ def _build_qss(tokens: Mapping[str, str]) -> str:
     QComboBox QAbstractItemView {{
         background: {t['card']};
         color: {t['text']};
-        border: 1px solid {t['border']};
+        border: 1px solid {t['control_border']};
         border-radius: 6px;
         selection-background-color: {t['accent']};
         selection-color: {t['accent_text']};
@@ -247,7 +252,7 @@ def _build_qss(tokens: Mapping[str, str]) -> str:
     QTreeWidget, QListWidget {{
         background: {t['card']};
         color: {t['text']};
-        border: 1px solid {t['border']};
+        border: 1px solid {t['control_border']};
         border-radius: 8px;
         padding: 4px;
     }}
@@ -291,7 +296,7 @@ def _build_qss(tokens: Mapping[str, str]) -> str:
     QMenu {{
         background: {t['card']};
         color: {t['text']};
-        border: 1px solid {t['border']};
+        border: 1px solid {t['control_border']};
         border-radius: 8px;
         padding: 6px;
     }}
@@ -328,7 +333,7 @@ def _build_qss(tokens: Mapping[str, str]) -> str:
         margin: 2px;
     }}
     QScrollBar::handle:vertical {{
-        background: {t['border']};
+        background: {t['control_border']};
         border-radius: 4px;
         min-height: 30px;
     }}
@@ -341,7 +346,7 @@ def _build_qss(tokens: Mapping[str, str]) -> str:
         margin: 2px;
     }}
     QScrollBar::handle:horizontal {{
-        background: {t['border']};
+        background: {t['control_border']};
         border-radius: 4px;
         min-width: 30px;
     }}

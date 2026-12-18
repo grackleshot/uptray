@@ -368,11 +368,12 @@ class RunWindow(QMainWindow):
         mode_frame.setObjectName("runModes")
         mode_frame.setStyleSheet(
             f"QFrame#runModes {{ background: {tokens['card2']};"
-            f" border: 1px solid {tokens['border']}; border-radius: 8px; }}"
+            f" border: 1px solid {tokens['control_border']}; border-radius: 8px; }}"
             "QFrame#runModes QPushButton { background: transparent;"
             " border: 1px solid transparent; padding: 4px 11px; }"
+            # The chosen segment is a state, so its edge must stand out from the track.
             f"QFrame#runModes QPushButton:checked {{ background: {tokens['card']};"
-            f" border-color: {tokens['border']}; color: {tokens['text']}; }}"
+            f" border-color: {tokens['muted']}; color: {tokens['text']}; }}"
             f"QFrame#runModes QPushButton:focus {{ border-color: {tokens['accent']}; }}"
         )
         modes = QHBoxLayout(mode_frame)

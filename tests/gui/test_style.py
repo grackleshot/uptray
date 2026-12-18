@@ -52,3 +52,35 @@ def test_text_tokens_stay_readable_on_their_backgrounds() -> None:
         assert _ratio(tokens["text"], tokens["bg"]) >= 4.5, name
         assert _ratio(tokens["muted"], tokens["bg"]) >= 4.5, name
         assert _ratio(tokens["muted"], tokens["card"]) >= 4.5, name
+
+
+def test_control_outlines_stand_out_from_their_surroundings() -> None:
+    """The shared edge measured 1.2:1 in light and 1.5:1 in dark: outlines nearly vanished."""
+    for name, tokens in THEMES.items():
+        for surface in ("bg", "card"):
+            assert _ratio(tokens["control_border"], tokens[surface]) >= 3.0, (name, surface)
+        # Card edges stay quieter than the controls that sit on them.
+        assert _ratio(tokens["border"], tokens["bg"]) < _ratio(
+            tokens["control_border"], tokens["bg"]
+        )
+
+
+def test_interactive_controls_take_the_strong_edge_and_cards_keep_the_quiet_one() -> None:
+    controls = (
+        "QPushButton",
+        "QLineEdit, QComboBox, QSpinBox, QPlainTextEdit",
+        "QComboBox QAbstractItemView",
+        "QTreeWidget, QListWidget",
+        "QMenu",
+    )
+    quiet = ("QFrame[card=\"true\"]", "QGroupBox", "QTabWidget::pane", "QToolTip")
+    for name, tokens in THEMES.items():
+        qss = _build_qss(tokens)
+        for selector in controls:
+            edge = _rule(qss, selector)["border"]
+            assert edge.endswith(tokens["control_border"]), (name, selector)
+        for selector in quiet:
+            edge = _rule(qss, selector)["border"]
+            assert edge.endswith(tokens["border"]), (name, selector)
+        for handle in ("QScrollBar::handle:vertical", "QScrollBar::handle:horizontal"):
+            assert _rule(qss, handle)["background"] == tokens["control_border"]
