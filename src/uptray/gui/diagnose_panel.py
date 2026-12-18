@@ -25,7 +25,7 @@ from uptray.core.topgrade_session import (
     available_agents,
     build_agent_command,
 )
-from uptray.gui.style import colors
+from uptray.gui.style import colors, role_font
 from uptray.gui.terminal_widget import TerminalWidget, webengine_available
 
 if TYPE_CHECKING:
@@ -65,6 +65,7 @@ class DiagnosePanel(QFrame):
         picker = QHBoxLayout()
         picker.setSpacing(8)
         diag_title = QLabel("<b>Diagnose the failure</b>")
+        diag_title.setFont(role_font(diag_title.font(), "title"))
         picker.addWidget(diag_title)
         picker.addStretch()
         picker.addWidget(QLabel(f'<span style="color:{tokens["muted"]}">Agent</span>'))
@@ -84,6 +85,14 @@ class DiagnosePanel(QFrame):
             open_term.clicked.connect(self._open_agent_external)
             picker.addWidget(open_term)
         diag_layout.addLayout(picker)
+        # Said here, at the point of action, not only in the README's privacy note.
+        notice = QLabel(
+            "Starting a session gives the agent this run's transcript. "
+            "The agent sends what it reads to its provider."
+        )
+        notice.setWordWrap(True)
+        notice.setStyleSheet(f"color: {tokens['muted']};")
+        diag_layout.addWidget(notice)
         self._agent_term = TerminalWidget()
         self._agent_term.input_ready.connect(self._agent_write)
         self._agent_term.set_resize_handler(self._on_agent_resize)
@@ -120,6 +129,10 @@ class DiagnosePanel(QFrame):
             # Kept apart so diagnose transcripts never show up as update runs.
             runs_dir=self._runs_dir / "agents",
             enable_askpass=False,
+            # An agent's terminal is not a topgrade transcript: it redraws the
+            # screen without ending a line, and reading it for prompts froze the
+            # whole app once that line had grown long enough.
+            parse_output=False,
             on_event=self.agent_event.emit,
         )
         try:

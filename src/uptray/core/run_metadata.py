@@ -3,13 +3,15 @@
 from __future__ import annotations
 
 import contextlib
+import heapq
 import json
 import os
 import tempfile
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
+from statistics import median
 
 _STEP_NAMES = {
     "flatpak": "Flatpak",
@@ -60,6 +62,7 @@ class RunMetadata:
     cancelled: bool
     transcript_incomplete: bool
     failed_steps: tuple[str, ...]
+    step_durations: dict[str, float] = field(default_factory=dict)
 
 
 def save_metadata(path: Path, record: RunMetadata) -> None:
@@ -77,6 +80,7 @@ def save_metadata(path: Path, record: RunMetadata) -> None:
         "cancelled": record.cancelled,
         "transcript_incomplete": record.transcript_incomplete,
         "failed_steps": record.failed_steps,
+        "step_durations": record.step_durations,
     }
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary: Path | None = None
@@ -131,6 +135,38 @@ def read_metadata(path: Path) -> RunMetadata | None:
             cancelled=cancelled,
             transcript_incomplete=transcript_incomplete,
             failed_steps=tuple(failed_steps),
+            step_durations=_read_durations(data.get("step_durations")),
         )
     except (OSError, ValueError, TypeError, KeyError, RecursionError):
         return None
+
+
+def _read_durations(value: object) -> dict[str, float]:
+    if not isinstance(value, dict):
+        return {}
+    return {
+        name: float(seconds) for name, seconds in value.items()
+        if isinstance(name, str) and name and type(seconds) in (int, float)
+        and 0 <= seconds <= 1e12
+    }
+
+
+def recent_step_medians(directory: Path, scope: str) -> dict[str, float]:
+    """Sample the five newest successful timed runs of this scope within recent history."""
+    samples: dict[str, list[float]] = {}
+    count = 0
+    # Generated sidecar names start with the UTC run timestamp.
+    for path in heapq.nlargest(50, directory.glob("*.log.json")):
+        record = read_metadata(path)
+        if (
+            record is None or record.scope != scope or record.returncode != 0
+            or record.cancelled or record.failed_steps or record.transcript_incomplete
+            or not record.step_durations
+        ):
+            continue
+        for name, seconds in record.step_durations.items():
+            samples.setdefault(name, []).append(seconds)
+        count += 1
+        if count == 5:
+            break
+    return {name: median(times) for name, times in samples.items()}

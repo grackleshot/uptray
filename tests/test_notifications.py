@@ -38,13 +38,13 @@ def test_notify_sends_action_buttons_and_returns_notification_id() -> None:
     client, bus, calls = _make_dbus_client()
     client._supports_actions = lambda: True
     handler = Mock()
-    actions = [("run_topgrade", "Run Topgrade"), ("dismiss", "Dismiss")]
+    actions = [("view_updates", "View updates"), ("run_topgrade", "Update now")]
 
     notification_id = client.notify("Updates", "2 available", actions, on_action=handler)
 
     assert notification_id == 731
     assert calls[0][1] == "Notify"
-    assert calls[0][3][5] == ["run_topgrade", "Run Topgrade", "dismiss", "Dismiss"]
+    assert calls[0][3][5] == ["view_updates", "View updates", "run_topgrade", "Update now"]
     assert bus.calls == ["dbus-message"]
 
 
@@ -86,7 +86,7 @@ def test_notify_falls_back_without_action_support(monkeypatch) -> None:
     result = client.notify(
         "Updates",
         "2 available",
-        [("run_topgrade", "Run Topgrade")],
+        [("run_topgrade", "Update now")],
         on_action=Mock(),
     )
 
@@ -179,7 +179,7 @@ def test_jeepney_builds_action_and_subscription_messages() -> None:
     notification_id = client._notify_dbus(
         "Updates",
         "2 available",
-        [("run_topgrade", "Run Topgrade"), ("dismiss", "Dismiss")],
+        [("view_updates", "View updates"), ("snooze", "Snooze")],
     )
     rule = MatchRule(
         type="signal",
@@ -193,10 +193,10 @@ def test_jeepney_builds_action_and_subscription_messages() -> None:
     assert notification_id == 731
     notify_call = client._bus.calls[0]
     assert notify_call.body[5] == [
-        "run_topgrade",
-        "Run Topgrade",
-        "dismiss",
-        "Dismiss",
+        "view_updates",
+        "View updates",
+        "snooze",
+        "Snooze",
     ]
     assert "member='ActionInvoked'" in subscription.body[0]
 

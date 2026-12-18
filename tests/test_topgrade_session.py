@@ -5,6 +5,7 @@ from __future__ import annotations
 import codecs
 import os
 import pty
+import re
 import socket
 import threading
 import time
@@ -15,6 +16,7 @@ import pytest
 from uptray.core import topgrade_session
 from uptray.core.run_history import list_runs
 from uptray.core.topgrade_session import (
+    _MAX_DANGLING,
     AskpassExpired,
     AskpassRequest,
     OutputChunk,
@@ -26,6 +28,7 @@ from uptray.core.topgrade_session import (
     TopgradeSession,
     TranscriptWarning,
     _ParserState,
+    _yes_no_prompt,
     build_diagnose_prompt,
     list_run_logs,
     parse_idle,
@@ -550,6 +553,100 @@ def test_terminal_control_output_does_not_clear_pending_menu_prompt() -> None:
 def test_parser_ignores_dangling_non_prompt_output() -> None:
     events = parse_topgrade_chunk(_ParserState(), "compiling foo [release]")
     assert not any(isinstance(e, PromptRequest) for e in events)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        ":: Proceed with installation? [Y/n] ",
+        "Clean cache? [yes/no]",
+        "Replace? [y/N/?]",
+        "Continue? [(y)es/(N)o] ",
+        "Install [extra] first, then proceed? [y/N]",
+        "not a prompt [n/y]",
+        "menu only [v/s/r/o/q]: ",
+        "unclosed [Y/n",
+        "no bracket y/n",
+        "[Y/n] [y/N]",
+        "[[y/n]",
+    ],
+)
+def test_yes_no_prompt_finds_the_bracket_the_pattern_found(text: str) -> None:
+    """The scan replaced a regex; it must pick the same bracket, and the same one first."""
+    pattern = re.compile(r"\[[^\]]*[Yy][^\]]*/[^\]]*[Nn][^\]]*\]")
+    match = pattern.search(text)
+
+    expected = None if match is None else (match.start(), match.end())
+
+    assert _yes_no_prompt(text) == expected
+
+
+def test_screen_redraws_without_a_line_end_cannot_stall_the_parser() -> None:
+    """An agent's terminal never ends a line and, in prose, may never close a
+    bracket. On 17 KB of that the yes/no pattern took minutes, on the reader
+    thread, with the GIL: the app froze. A closing bracket lets a pattern off
+    early, so the stream has none.
+    """
+    redraw = (
+        "\x1b[1;1H\x1b[38;5;75;49m>_ OpenAI Codex v0.178.0\x1b[0m\x1b[K\x1b[2;1H"
+        ' disable = [ "self_update", the only entry you need: yes/no and/or y/n, not ready yet'
+    )
+    assert "]" not in strip_ansi(redraw)
+    stream = redraw * (256 * 4096 // len(redraw) + 1)
+    state = _ParserState()
+
+    started = time.perf_counter()
+    for offset in range(0, len(stream), 4096):
+        parse_topgrade_chunk(state, stream[offset : offset + 4096])
+        # Checked as it goes: without the cap this fails at once instead of hanging.
+        assert len(state.buffer) <= _MAX_DANGLING
+    elapsed = time.perf_counter() - started
+
+    assert elapsed < 5.0, f"parsing 1 MB of screen redraws took {elapsed:.1f} s"
+
+
+def test_a_prompt_at_the_end_of_a_long_redraw_is_still_seen() -> None:
+    """Capping the dangling line must keep its end, which is where a prompt is."""
+    state = _ParserState()
+    parse_topgrade_chunk(state, "\x1b[K" + "x" * (3 * _MAX_DANGLING))
+
+    events = parse_topgrade_chunk(state, " Proceed with installation? [Y/n]: ")
+
+    questions = [e.question for e in events if isinstance(e, PromptRequest)]
+    assert len(questions) == 1
+    assert questions[0].endswith("Proceed with installation? [Y/n]:")
+    assert len(questions[0]) <= _MAX_DANGLING + len(" Proceed with installation? [Y/n]: ")
+
+
+def test_session_can_leave_its_output_unparsed(tmp_path: Path) -> None:
+    """For a program whose output is not topgrade's: raw output and the finish only."""
+    script = tmp_path / "not_topgrade.sh"
+    script.write_text(
+        "#!/bin/sh\n"
+        "printf '\\n── 12:00:00 - Demo ──────────\\n'\n"
+        "printf 'Continue? [Y/n]: y\\n'\n"
+        "printf 'Demo: FAILED\\n'\n"
+        "exit 0\n",
+        encoding="utf-8",
+    )
+    script.chmod(0o755)
+    events: list[object] = []
+    session = TopgradeSession(
+        ["/bin/sh", str(script)],
+        log_path=tmp_path / "runs" / "agent.log",
+        enable_askpass=False,
+        parse_output=False,
+        on_event=events.append,
+    )
+    session.start()
+    session.wait(timeout=5)
+    session.close()
+
+    kinds = {type(event) for event in events}
+    assert {OutputChunk, SessionFinished} <= kinds
+    assert not kinds & {StepEvent, PromptRequest, PromptCleared, RetryPrompt}
+    assert session.failed_step is None
+    assert "Continue? [Y/n]" in _output_text(events)
 
 
 def test_diagnose_prompt_includes_reason_when_known(tmp_path: Path) -> None:

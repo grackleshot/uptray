@@ -6,12 +6,23 @@ import re
 import shutil
 import time
 from collections import deque
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 from PySide6.QtCore import QSize, Qt, QTimer, Signal
-from PySide6.QtGui import QCloseEvent, QKeyEvent, QKeySequence, QResizeEvent, QShowEvent
+from PySide6.QtGui import (
+    QCloseEvent,
+    QFontDatabase,
+    QKeyEvent,
+    QKeySequence,
+    QResizeEvent,
+    QShowEvent,
+    QTextCharFormat,
+    QTextCursor,
+)
 from PySide6.QtWidgets import (
+    QApplication,
     QButtonGroup,
     QFrame,
     QHBoxLayout,
@@ -35,7 +46,7 @@ from uptray.core.config import save_run_mode
 from uptray.core.logging import get_logger
 from uptray.core.notifications import send_message
 from uptray.core.run_history import prune_runs
-from uptray.core.run_metadata import describe_run_scope
+from uptray.core.run_metadata import describe_run_scope, recent_step_medians
 from uptray.core.topgrade_session import (
     AskpassExpired,
     AskpassRequest,
@@ -52,15 +63,17 @@ from uptray.core.topgrade_session import (
 )
 from uptray.gui.diagnose_panel import DiagnosePanel
 from uptray.gui.dialog import ReviewLogDialog
-from uptray.gui.icons import ICON_LG, ICON_MD, ICON_SM, IconCache, spinner_pixmaps, status_pixmap
+from uptray.gui.icons import ICON_LG, ICON_SM, spinner_pixmaps, status_pixmap
 from uptray.gui.run_prompt_bar import build_prompt_bar
 from uptray.gui.run_simple_page import build_simple_page
 from uptray.gui.style import (
     apply_theme,
     colors,
     restore_window_state,
+    role_font,
     save_window_state,
     set_danger,
+    set_plain,
     set_primary,
     tag_card,
 )
@@ -80,6 +93,67 @@ _ACTIVITY_LINES = 6
 _ACTIVITY_CHARS = 1000
 _PERCENTAGE = re.compile(r"(?<![\d.])(100|[1-9]?\d)(?:\.\d+)?\s*%")
 _STEP_SEPARATOR = re.compile(r"^(?:─{2,}|―{2,}|-{3,})")
+# What a line may be made of and still say nothing: a percentage, a bar of
+# hashes or dashes, or punctuation.
+_FILLER = re.compile(
+    rf"{_PERCENTAGE.pattern}|[#=*_.]{{2,}}|-{{2,}}|[\s()\[\]<>|/\\+:,~─]+"
+)
+_NUMBER = re.compile(r"\d+(?:\.\d+)?")
+# Two or more spaces inside a line: it was laid out in columns.
+_COLUMNS = re.compile(r"\S {2,}\S")
+
+
+def _informative(line: str) -> str:
+    """Return the line when it says something, or "" when it is only a progress indicator.
+
+    A bare "43%", a bar of hashes or a step's heading is no news.
+    """
+    stripped = line.strip()
+    if not stripped or _STEP_SEPARATOR.match(stripped):
+        return ""
+    remainder = _FILLER.sub("", stripped)
+    return "" if not remainder or remainder.isdigit() else stripped
+
+
+def _is_columnar(line: str) -> bool:
+    """Tell whether a line comes in columns, which only a monospace font keeps aligned."""
+    return any(_COLUMNS.search(part) for part in line.split("\n"))
+
+
+# A yes/no prompt's bracket, the keys a menu advertises, and the word it gives a key.
+_YES_NO = re.compile(r"\[([^\]/]*)/([^\]]*)\]")
+_MENU_KEYS = re.compile(r"\[((?:\w/)+\w+)\]")
+_DEFAULT = re.compile(r"default\s*=\s*([^)\s]+)")
+
+
+def _default_yes(question: str) -> bool:
+    """Tell whether the capital in a yes/no prompt, the answer Enter gives, is the yes."""
+    match = _YES_NO.search(question)
+    if match is None:
+        return False
+    return "Y" in match.group(1) and "N" not in match.group(2)
+
+
+def _advertised_default(question: str) -> str | None:
+    """The answer a prompt says Enter sends, as pacman's "(default=1)" does."""
+    match = _DEFAULT.search(question)
+    return match.group(1) if match else None
+
+
+def _menu_keys(question: str) -> list[str]:
+    """The keys a menu prompt advertises, as pacdiff's "[v/m/s/r/o/q]" does."""
+    match = _MENU_KEYS.search(question)
+    return match.group(1).split("/") if match else []
+
+
+def _key_label(question: str, key: str) -> str:
+    """Name a key with the word the prompt itself gave it: "(V)iew" names v "View".
+
+    When the prompt gives no word, the key's letter is all that can honestly be said.
+    """
+    match = re.search(rf"\(({re.escape(key)})\)\s*([^,:]+)", question, re.IGNORECASE)
+    return key.upper() + match.group(2).strip() if match else key.upper()
+
 
 _STEP_STATUS: dict[str, tuple[str, str]] = {
     "pending": ("pending", "Waiting"),
@@ -87,7 +161,8 @@ _STEP_STATUS: dict[str, tuple[str, str]] = {
     "succeeded": ("done", "Done"),
     "failed": ("failed", "Failed"),
     "skipped": ("skipped", "Skipped"),
-    "ended": ("skipped", "Ended"),
+    # Topgrade moved on without saying how this step went: the word the run history uses.
+    "ended": ("unconfirmed", "Unconfirmed"),
 }
 
 
@@ -97,6 +172,15 @@ def _format_elapsed(seconds: int) -> str:
     if hours:
         return f"{hours}:{minutes:02d}:{secs:02d}"
     return f"{minutes}:{secs:02d}"
+
+
+def _duration_label(seconds: float, *, approximate: bool = False) -> str:
+    minutes, secs = divmod(round(seconds), 60)
+    if not minutes:
+        return f"{secs}s"
+    if approximate:
+        return f"{round(seconds / 60)} min"
+    return f"{minutes}m {secs:02d}s"
 
 
 def _bounded(text: str, limit: int) -> str:
@@ -120,6 +204,8 @@ class RunWindow(QMainWindow):
     _prompt_bar: QFrame
     _prompt_label: QLabel
     _prompt_detail: QLabel
+    _prompt_keys_row: QHBoxLayout
+    _prompt_hint: QLabel
     _btn_prompt_yes: QPushButton
     _btn_prompt_no: QPushButton
     _btn_prompt_term: QPushButton
@@ -158,13 +244,21 @@ class RunWindow(QMainWindow):
         self._step_order: list[str] = []
         self._step_items: dict[str, QListWidgetItem] = {}
         self._current_step: str | None = None
+        self._step_started = 0.0
+        self._medians: dict[str, float] = {}
         self._failed_step: str | None = None
         self._returncode: int | None = None
         self._log_path: Path | None = None
         self._elapsed = 0
         self._started_at: float | None = None
+        # Oldest first, like the Verbose terminal; _render_activity writes them in order.
         self._activity_lines: deque[tuple[str, str, str]] = deque(maxlen=_ACTIVITY_LINES)
+        self._mono_format = QTextCharFormat()
+        self._mono_format.setFontFamilies(
+            [QFontDatabase.systemFont(QFontDatabase.SystemFont.FixedFont).family()]
+        )
         self._pty_prompt: PromptRequest | RetryPrompt | None = None
+        self._prompt_key_buttons: list[QPushButton] = []
         self._announced_pty_prompt = False
         self._askpass_requests: deque[AskpassRequest] = deque()
         self._prompt_in_terminal = False
@@ -179,6 +273,13 @@ class RunWindow(QMainWindow):
         self._terminal_size = (24, 80)
         self._steps_requested: bool | None = None
         self._spin_frame = 0
+        # Percentages reported by the running step (see _track_percentage).
+        self._percent_step: str | None = None
+        self._percent_prev = 0
+        self._percent_run = 0
+        self._percent_value: int | None = None
+        # Diagnose is offered only after a run has failed.
+        self._diagnosable = False
 
         self.setWindowTitle(title or "Uptray — Run")
         self.setMinimumSize(640, 480)
@@ -191,7 +292,6 @@ class RunWindow(QMainWindow):
         layout = QVBoxLayout(root)
         layout.setContentsMargins(16, 12, 16, 12)
         layout.setSpacing(8)
-        layout.addLayout(self._build_toolbar(tokens))
         layout.addLayout(self._build_status(tokens))
 
         self._progress = QProgressBar()
@@ -214,6 +314,7 @@ class RunWindow(QMainWindow):
         layout.addWidget(self._warning_label)
 
         body = self._build_body(tokens)
+        self._mono_format.setFontPointSize(self._activity.font().pointSizeF())
         self._diagnose = DiagnosePanel(cfg, self._runs_dir, self._diagnose_prompt)
         self._splitter = QSplitter(Qt.Orientation.Vertical)
         self._splitter.addWidget(body)
@@ -234,18 +335,9 @@ class RunWindow(QMainWindow):
         QTimer.singleShot(0, self._start)
 
     def _build_toolbar(self, tokens: dict[str, str]) -> QHBoxLayout:
+        """The view controls, shown at the right of the status row."""
         toolbar = QHBoxLayout()
         toolbar.setSpacing(8)
-        icon = QLabel()
-        icon.setPixmap(IconCache(self._cfg.tray.icon_style).application().pixmap(ICON_MD))
-        toolbar.addWidget(icon)
-        brand = QLabel("Uptray")
-        brand_font = brand.font()
-        brand_font.setPointSizeF(brand_font.pointSizeF() + 2)
-        brand_font.setBold(True)
-        brand.setFont(brand_font)
-        toolbar.addWidget(brand)
-        toolbar.addStretch()
 
         self._btn_steps = QPushButton("Steps")
         self._btn_steps.setCheckable(True)
@@ -256,7 +348,10 @@ class RunWindow(QMainWindow):
         self._btn_review.clicked.connect(self._review_log)
         toolbar.addWidget(self._btn_review)
         self._btn_diagnose = QPushButton("Diagnose")
+        self._btn_diagnose.setToolTip("Start an AI agent on the failed run's transcript")
         self._btn_diagnose.clicked.connect(self._toggle_diagnose)
+        # Hidden until a run has failed (see _refresh_diagnose_visibility).
+        self._btn_diagnose.hide()
         toolbar.addWidget(self._btn_diagnose)
 
         self._mode_simple = QPushButton("Simple")
@@ -275,11 +370,12 @@ class RunWindow(QMainWindow):
         mode_frame.setObjectName("runModes")
         mode_frame.setStyleSheet(
             f"QFrame#runModes {{ background: {tokens['card2']};"
-            f" border: 1px solid {tokens['border']}; border-radius: 8px; }}"
+            f" border: 1px solid {tokens['control_border']}; border-radius: 8px; }}"
             "QFrame#runModes QPushButton { background: transparent;"
             " border: 1px solid transparent; padding: 4px 11px; }"
+            # The chosen segment is a state, so its edge must stand out from the track.
             f"QFrame#runModes QPushButton:checked {{ background: {tokens['card']};"
-            f" border-color: {tokens['border']}; color: {tokens['text']}; }}"
+            f" border-color: {tokens['muted']}; color: {tokens['text']}; }}"
             f"QFrame#runModes QPushButton:focus {{ border-color: {tokens['accent']}; }}"
         )
         modes = QHBoxLayout(mode_frame)
@@ -304,10 +400,7 @@ class RunWindow(QMainWindow):
         self._state_label = QLabel(self._monitor_status)
         self._state_label.setTextFormat(Qt.TextFormat.PlainText)
         self._state_label.setWordWrap(True)
-        state_font = self._state_label.font()
-        state_font.setPointSizeF(state_font.pointSizeF() + 8)
-        state_font.setBold(True)
-        self._state_label.setFont(state_font)
+        self._state_label.setFont(role_font(self._state_label.font(), "display", bold=True))
         self._subtitle_label = QLabel("Starting Topgrade…")
         self._subtitle_label.setTextFormat(Qt.TextFormat.PlainText)
         self._subtitle_label.setWordWrap(True)
@@ -316,6 +409,11 @@ class RunWindow(QMainWindow):
         state_box.addWidget(self._subtitle_label)
         header.addLayout(state_box, 1)
 
+        # The toolbar sits at the right of the status, above the elapsed time,
+        # so the state is the first thing the eye meets.
+        side = QVBoxLayout()
+        side.setSpacing(6)
+        side.addLayout(self._build_toolbar(tokens))
         elapsed = QVBoxLayout()
         elapsed.setSpacing(1)
         elapsed_title = QLabel("Elapsed time")
@@ -325,12 +423,10 @@ class RunWindow(QMainWindow):
         self._elapsed_label = QLabel("0:00")
         self._elapsed_label.setAlignment(Qt.AlignmentFlag.AlignRight)
         self._elapsed_label.setAccessibleName("Elapsed time")
-        elapsed_font = self._elapsed_label.font()
-        elapsed_font.setPointSizeF(elapsed_font.pointSizeF() + 3)
-        elapsed_font.setBold(True)
-        self._elapsed_label.setFont(elapsed_font)
+        self._elapsed_label.setFont(role_font(self._elapsed_label.font(), "title", bold=True))
         elapsed.addWidget(self._elapsed_label)
-        header.addLayout(elapsed)
+        side.addLayout(elapsed)
+        header.addLayout(side)
         return header
 
     def _build_body(self, tokens: dict[str, str]) -> QSplitter:
@@ -343,9 +439,7 @@ class RunWindow(QMainWindow):
         steps_layout.setContentsMargins(9, 10, 9, 8)
         steps_layout.setSpacing(5)
         heading = QLabel("Steps")
-        font = heading.font()
-        font.setBold(True)
-        heading.setFont(font)
+        heading.setFont(role_font(heading.font(), "title", bold=True))
         steps_layout.addWidget(heading)
         self._step_list = QListWidget()
         self._step_list.setAccessibleName("Topgrade steps")
@@ -353,8 +447,10 @@ class RunWindow(QMainWindow):
         self._step_list.setWordWrap(True)
         self._step_list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self._step_list.setStyleSheet(
-            "QListWidget { background: transparent; border: none; padding: 0; }"
-            "QListWidget::item { padding: 5px 3px; border-radius: 4px; }"
+            # The transparent border holds the ring's room; the items give it back.
+            f"QListWidget {{ background: transparent; border: 2px solid transparent; padding: 0; }}"
+            f"QListWidget:focus {{ border-color: {tokens['accent']}; }}"
+            "QListWidget::item { padding: 3px 1px; border-radius: 4px; }"
         )
         steps_layout.addWidget(self._step_list)
         body.addWidget(self._steps_panel)
@@ -381,6 +477,12 @@ class RunWindow(QMainWindow):
     def _build_footer(self, tokens: dict[str, str]) -> QHBoxLayout:
         footer = QHBoxLayout()
         footer.setSpacing(8)
+        # Stop keeps the far left and Close the far right in every state, so
+        # neither changes meaning or place while the window is used.
+        self._btn_cancel = QPushButton(self._stop_text)
+        set_danger(self._btn_cancel)
+        self._btn_cancel.clicked.connect(self._cancel)
+        footer.addWidget(self._btn_cancel)
         scope = QLabel(f"Scope · {_bounded(self._scope, 120)}")
         scope.setToolTip(self._scope)
         scope.setTextFormat(Qt.TextFormat.PlainText)
@@ -393,8 +495,8 @@ class RunWindow(QMainWindow):
         self._btn_try_again.clicked.connect(self._try_again)
         self._btn_try_again.hide()
         footer.addWidget(self._btn_try_again)
-        self._btn_run_real = QPushButton("Run for real")
-        self._btn_run_real.setToolTip("Run the update with this scope")
+        self._btn_run_real = QPushButton("Update now")
+        self._btn_run_real.setToolTip("Apply the updates this preview listed")
         self._btn_run_real.clicked.connect(self._run_for_real)
         self._btn_run_real.hide()
         set_primary(self._btn_run_real)
@@ -402,10 +504,11 @@ class RunWindow(QMainWindow):
         self._btn_hide = QPushButton("Hide to tray")
         self._btn_hide.clicked.connect(self.close)
         footer.addWidget(self._btn_hide)
-        self._btn_cancel = QPushButton(self._stop_text)
-        set_danger(self._btn_cancel)
-        self._btn_cancel.clicked.connect(self._cancel)
-        footer.addWidget(self._btn_cancel)
+        self._btn_close = QPushButton("Close")
+        self._btn_close.clicked.connect(self.close)
+        footer.addWidget(self._btn_close)
+        # While the run is active the window can only be hidden; see closeEvent.
+        self._btn_close.setEnabled(False)
         return footer
 
     @property
@@ -483,6 +586,7 @@ class RunWindow(QMainWindow):
                 return
             command = [topgrade, *self._extra_args]
 
+        self._medians = recent_step_medians(self._runs_dir, self._scope)
         self._started_at = self._last_output = time.monotonic()
         self._refresh_subtitle()
         try:
@@ -537,17 +641,24 @@ class RunWindow(QMainWindow):
         self._transcript_incomplete = False
         self._warning_label.hide()
         self._subtitle_label.setToolTip("")
-        self._btn_diagnose.setDefault(False)
-        self._btn_cancel.setDefault(False)
+        self._btn_try_again.setDefault(False)
+        self._btn_close.setDefault(False)
         self._btn_cancel.setText(self._stop_text)
         set_danger(self._btn_cancel)
         self._btn_cancel.setEnabled(True)
+        self._btn_cancel.show()
         self._btn_hide.show()
+        self._btn_close.setEnabled(False)
         self._returncode = None
         self._session = None
         self._log_path = None
         self._failed_step = None
         self._current_step = None
+        self._percent_step = None
+        self._percent_run = 0
+        self._percent_value = None
+        self._diagnosable = False
+        self._refresh_diagnose_visibility()
         self._steps.clear()
         self._step_order.clear()
         self._step_items.clear()
@@ -575,7 +686,15 @@ class RunWindow(QMainWindow):
             self._elapsed = int(time.monotonic() - self._started_at)
         self._elapsed_label.setText(_format_elapsed(self._elapsed))
 
-    def _set_state(self, kind: str, title: str, detail: str, *, status: str | None = None) -> None:
+    def _set_state(
+        self,
+        kind: str,
+        title: str,
+        detail: str,
+        *,
+        status: str | None = None,
+        window: str | None = None,
+    ) -> None:
         if kind != self._state_kind:
             self._state_kind = kind
             self._state_icon.setPixmap(status_pixmap(kind, ICON_LG))
@@ -584,29 +703,94 @@ class RunWindow(QMainWindow):
         if detail != self._subtitle_label.text():
             self._subtitle_label.setText(detail)
             self._subtitle_label.setVisible(bool(detail))
+        # The window title names the state first, so a window behind others can
+        # be found by it in the taskbar: "Needs your answer — Uptray".
+        window_title = f"{window or title} — Uptray"
+        if window_title != self.windowTitle():
+            self.setWindowTitle(window_title)
         compact = _bounded(status or title, 90)
         if compact != self._monitor_status:
             self._monitor_status = compact
             self.monitor_status_changed.emit(compact)
 
+    def _step_counts(self) -> str:
+        """Say how many steps finished and how many are running, as "2 done · 1 running".
+
+        There is no known total, so the counts are what can honestly be said.
+        While the first step is the whole story, the subtitle says less.
+        """
+        states = [event.status for event in self._steps.values()]
+        done = states.count("ended") + states.count("succeeded")
+        running = states.count("running")
+        failed = states.count("failed")
+        if not (done or failed) and running == 1:
+            return ""
+        parts = []
+        if done:
+            parts.append(f"{done} done")
+        parts.append(f"{running} running" if running else "none running")
+        if failed:
+            parts.append(f"{failed} failed")
+        return " · ".join(parts)
+
     def _refresh_subtitle(self) -> None:
         if not self.is_active or self._cancelling or self._decision is not None:
             return
-        title = "Previewing changes" if self._is_dry_run else "Updating your computer…"
+        run_title = "Previewing changes" if self._is_dry_run else "Updating your computer"
+        title = f"{run_title}…" if not self._is_dry_run else run_title
         status = "Previewing changes" if self._is_dry_run else "Updating"
         detail = "Starting Topgrade…" if not self._step_order else "Running Topgrade…"
+        remaining = sum(
+            seconds for name, seconds in self._medians.items() if name not in self._steps
+        )
         if self._current_step is not None:
             step = _bounded(self._current_step, 100)
             ordinal = self._step_order.index(self._current_step) + 1
             status = f"{status} · {step}"
+            counts = self._step_counts()
             if self._is_dry_run:
-                detail = f"Step {ordinal} · {step}"
+                detail = f"Step {ordinal} · {step}" + (f" · {counts}" if counts else "")
             else:
-                title, detail = step, f"Step {ordinal} · In progress"
+                title, detail = step, f"Step {ordinal} · {counts or 'In progress'}"
+            elapsed = time.monotonic() - self._step_started
+            expected = self._medians.get(self._current_step)
+            if expected is not None:
+                remaining += max(0, expected - elapsed)
+                if elapsed >= max(expected * 2, expected + 10):
+                    usual = _duration_label(expected)
+                    detail += f" · usually {usual}, now {_duration_label(elapsed)}"
             silent = int(time.monotonic() - self._last_output)
             if silent >= SILENCE_HINT_S:
                 detail += f" · no output for {_format_elapsed(silent)}"
-        self._set_state("running", title, detail, status=status)
+        if remaining > 0:
+            estimate = f"about {_duration_label(max(1, remaining), approximate=True)} left"
+            detail += f" · {estimate}"
+            status = f"{status[:60]} · {estimate}"
+        self._set_state("running", title, detail, status=status, window=run_title)
+
+    def _track_percentage(self, event: StepEvent) -> None:
+        """Follow the running step's percentages so the bar only shows real progress.
+
+        Every output line of a running step arrives here. A percentage counts
+        only at the end of its line, where progress indicators put it, and it
+        drives the bar once two in a row have not gone down: a real indicator
+        redraws, a stray figure inside a sentence does not. It is never shown
+        at 100: one finished file says nothing about what is left, and the
+        longest steps print one per downloaded file.
+        """
+        if event.status != "running":
+            return
+        line = event.latest_line.strip()
+        matches = list(_PERCENTAGE.finditer(line))
+        if not matches or matches[-1].end() != len(line):
+            self._percent_value = None
+            return
+        value = int(matches[-1].group(1))
+        if event.name != self._percent_step or value < self._percent_prev:
+            self._percent_step, self._percent_run = event.name, 0
+        self._percent_prev = value
+        self._percent_run += 1
+        self._percent_value = value if self._percent_run >= 2 and value < 100 else None
 
     def _refresh_progress(self) -> None:
         """Show current-operation percentages and pause progress while blocked."""
@@ -617,13 +801,11 @@ class RunWindow(QMainWindow):
             self._task_progress.update(None)
             return
         self._progress.show()
-        step = self._steps.get(self._current_step or "")
-        match = _PERCENTAGE.search(step.latest_line) if step else None
-        if match is None:
+        percentage = self._percent_value if self._percent_step == self._current_step else None
+        if percentage is None:
             self._progress.setRange(0, 0)
             self._task_progress.update(None)
         else:
-            percentage = int(match.group(1))
             self._progress.setRange(0, 100)
             self._progress.setValue(percentage)
             self._task_progress.update(percentage / 100)
@@ -655,11 +837,14 @@ class RunWindow(QMainWindow):
             return
         # Parsed lines, rather than terminal redraws, indicate progress.
         self._last_output = time.monotonic()
+        self._track_percentage(event)
         prior = self._steps.get(event.name)
         if prior is None:
             self._step_order.append(event.name)
         self._steps[event.name] = event
         if event.status == "running":
+            if self._current_step != event.name:
+                self._step_started = self._last_output
             self._current_step = event.name
         elif self._current_step == event.name:
             self._current_step = None
@@ -680,38 +865,64 @@ class RunWindow(QMainWindow):
             text = f"Started {event.name}"
         elif event.status == "succeeded":
             text = f"{event.name} completed"
-        elif event.status in {"skipped", "ended"}:
-            text = f"{event.name} {event.status}"
+        elif event.status == "skipped":
+            text = f"{event.name} skipped"
+        elif event.status == "ended":
+            text = f"{event.name} ended (unconfirmed)"
         elif event.status == "failed":
             text = f"{event.name} failed" + (f": {event.reason}" if event.reason else "")
         else:
-            text = event.reason or event.latest_line
+            text = event.reason or _informative(event.latest_line)
         if not text:
             return
         text = _bounded(text, _ACTIVITY_CHARS)
-        latest = next((line for _, step, line in self._activity_lines if step == event.name), None)
+        latest = next(
+            (line for _, step, line in reversed(self._activity_lines) if step == event.name), None
+        )
         if text == latest:  # also the Summary repeating a failure already shown
             return
         if self._activity_lines:
-            _, step, previous = self._activity_lines[0]
+            _, step, previous = self._activity_lines[-1]
             # A failure report grows a line at a time: keep only its latest form.
             growing_failure = event.status == "failed" and prior is not None and (
                 prior.status == "failed"
             )
             if step == event.name and (
                 growing_failure
+                # A progress line of the same shape as the one before it is that
+                # line moved on: files, sizes and percentages change, the line does not.
                 or (
                     _PERCENTAGE.search(text)
-                    and _PERCENTAGE.sub("%", text) == _PERCENTAGE.sub("%", previous)
+                    and _NUMBER.sub("#", text) == _NUMBER.sub("#", previous)
                 )
             ):
-                self._activity_lines.popleft()
+                self._activity_lines.pop()
         if self._started_at is not None:
             self._update_elapsed()
-        self._activity_lines.appendleft((_format_elapsed(self._elapsed), event.name, text))
-        self._activity.setPlainText(
-            "\n\n".join(f"{timestamp}   {line}" for timestamp, _, line in self._activity_lines)
-        )
+        self._activity_lines.append((_format_elapsed(self._elapsed), event.name, text))
+        self._render_activity()
+
+    def _render_activity(self) -> None:
+        """Write the feed oldest first, like the Verbose terminal, and keep the reader's place.
+
+        A reader at the newest line is carried along with it; one who scrolled
+        up to read stays where they are. Lines that come in columns, such as a
+        package table, get a monospace font so the columns line up.
+        """
+        view = self._activity
+        bar = view.verticalScrollBar()
+        where, follow = bar.value(), bar.value() >= bar.maximum()
+        cursor = QTextCursor(view.document())
+        cursor.beginEditBlock()
+        cursor.select(QTextCursor.SelectionType.Document)
+        cursor.removeSelectedText()
+        for index, (timestamp, _step, line) in enumerate(self._activity_lines):
+            if index:
+                cursor.insertText("\n\n")
+            cursor.insertText(f"{timestamp}   ")
+            cursor.insertText(line, self._mono_format if _is_columnar(line) else QTextCharFormat())
+        cursor.endEditBlock()
+        bar.setValue(bar.maximum() if follow else min(where, bar.maximum()))
 
     def _update_step_item(self, name: str) -> None:
         step = self._steps.get(name)
@@ -734,6 +945,9 @@ class RunWindow(QMainWindow):
             self._step_items[name] = item
             self._step_list.addItem(item)
             self._step_list.scrollToBottom()
+        # How long a step took is worth a word once it ended; a skipped one ran for nothing.
+        if step.duration_s is not None and step.status in ("ended", "succeeded", "failed"):
+            word += f" · {_duration_label(step.duration_s)}"
         item.setText(f"{name}\n{word}")
         item.setIcon(status_pixmap(icon_kind, ICON_SM))
         item.setToolTip(f"{name} · {word}\n{step.reason or step.latest_line}".strip())
@@ -777,10 +991,16 @@ class RunWindow(QMainWindow):
         elif not self._announced_pty_prompt:
             self._announced_pty_prompt = True
             self._notify_if_unseen("Topgrade needs your answer", self._prompt_label.text())
+        # No focus grab. The notification and the taskbar's attention mark say
+        # that the window is waiting; the user comes to it when they are ready.
         if self.isHidden() or self.isMinimized():
-            self.showNormal()
-            self.raise_()
-            self.activateWindow()
+            self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+            try:
+                self.showNormal()
+            finally:
+                self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, False)
+        if not self.isActiveWindow():
+            QApplication.alert(self)  # until the window is activated
         self.focus_pending_input()
 
     def _render_decision(self) -> None:
@@ -788,6 +1008,8 @@ class RunWindow(QMainWindow):
         if decision is None:
             self._prompt_bar.hide()
             self._prompt_input.clear()
+            self._render_key_buttons("", [])
+            self._prompt_hint.hide()
             self._refresh_progress()
             self._refresh_subtitle()
         else:
@@ -812,7 +1034,8 @@ class RunWindow(QMainWindow):
             question = f"Retry the {step} step?" if step else "Retry the failed step?"
             failed = self._steps.get(step or "")
             if failed is not None:
-                prompt_detail = failed.reason or failed.latest_line
+                # A reason explains the retry; a progress line such as "61%" does not.
+                prompt_detail = failed.reason or _informative(failed.latest_line)
         elif isinstance(decision, AskpassRequest):
             status = "Waiting for a password"
             question = f"Password required for {step}" if step else "Password required"
@@ -832,12 +1055,25 @@ class RunWindow(QMainWindow):
         self._prompt_detail.setVisible(bool(prompt_detail))
         self._btn_prompt_yes.setVisible(yesno)
         self._btn_prompt_no.setVisible(yesno)
+        if yesno:
+            # The answer Enter gives is marked as the one to take, not only focused.
+            default_yes = _default_yes(question)
+            set_primary(self._btn_prompt_yes if default_yes else self._btn_prompt_no)
+            set_plain(self._btn_prompt_no if default_yes else self._btn_prompt_yes)
+        keys = _menu_keys(question) if typed else []
+        if keys or self._prompt_key_buttons:
+            self._render_key_buttons(question, keys)
+        default = _advertised_default(question) if typed and not keys else None
+        self._prompt_hint.setText(f"Enter alone sends {default}, the default." if default else "")
+        self._prompt_hint.setVisible(default is not None and not self._prompt_in_terminal)
         self._btn_prompt_term.setVisible(yesno or typed)
         self._btn_retry.setVisible(retry)
         self._btn_skip.setVisible(retry)
         self._btn_retry_more.setVisible(retry)
+        # A key menu takes its keys and nothing else, so there is nothing to type.
+        typing = password or (typed and not keys)
         self._prompt_input.clear()
-        self._prompt_input.setVisible(password or typed)
+        self._prompt_input.setVisible(typing)
         self._prompt_input.setEchoMode(
             QLineEdit.EchoMode.Password if password else QLineEdit.EchoMode.Normal
         )
@@ -845,9 +1081,30 @@ class RunWindow(QMainWindow):
         self._prompt_input.setPlaceholderText(placeholder)
         self._prompt_input.setAccessibleName(placeholder)
         self._btn_prompt_send.setText("Authenticate" if password else "Send")
-        self._btn_prompt_send.setVisible(password or typed)
+        self._btn_prompt_send.setVisible(typing)
         self._btn_prompt_cancel.setVisible(password)
         self._prompt_bar.setVisible(password or not self._prompt_in_terminal)
+
+    def _render_key_buttons(self, question: str, keys: list[str]) -> None:
+        """Offer a button per key of a menu prompt, such as pacdiff's [v/m/s/r/o/q].
+
+        Each button sends its key, exactly as typing it would.
+        """
+        row = self._prompt_keys_row
+        self._prompt_key_buttons = []
+        while row.count():
+            item = row.takeAt(0)
+            widget = item.widget() if item is not None else None
+            if widget is not None:
+                widget.hide()  # gone at once; the event loop frees it a moment later
+                widget.deleteLater()
+        if self._prompt_in_terminal:
+            return
+        for key in keys:
+            button = QPushButton(_bounded(_key_label(question, key), 28))
+            button.clicked.connect(partial(self._answer_prompt, key))
+            row.addWidget(button)
+            self._prompt_key_buttons.append(button)
 
     def focus_pending_input(self) -> None:
         """Restore keyboard focus to the latest answer or its terminal."""
@@ -861,7 +1118,7 @@ class RunWindow(QMainWindow):
         elif isinstance(decision, PromptRequest):
             if decision.free_text:
                 self._prompt_input.setFocus()
-            elif "[Y/n]" in decision.question:
+            elif _default_yes(decision.question):
                 # Enter answers with the capitalised default, as it does in a terminal.
                 self._btn_prompt_yes.setFocus()
             else:
@@ -942,13 +1199,12 @@ class RunWindow(QMainWindow):
             self._session.resize(rows, cols)
 
     def confirm_stop(self) -> bool:
-        """Ask before interrupting an active update."""
+        """Ask before interrupting an active update. A preview changes nothing, so it just stops."""
         if self._session is None or not self._session.running:
             return True
         if self._is_dry_run:
-            prompt = "Stop this preview?"
-        else:
-            prompt = "Stopping Topgrade partway can leave packages half-installed. Stop anyway?"
+            return True
+        prompt = "Stopping Topgrade partway can leave packages half-installed. Stop anyway?"
         answer = QMessageBox.question(
             self,
             self._stop_text + "?",
@@ -959,25 +1215,25 @@ class RunWindow(QMainWindow):
         return answer == QMessageBox.StandardButton.Yes
 
     def _cancel(self) -> None:
+        """Stop the run. The button exists only while one is active."""
         if self._session is None or not self.is_active:
-            self.close()
-        elif self._session.running and self.confirm_stop() and self.is_active:
+            return
+        if self._session.running and self.confirm_stop() and self.is_active:
             self._cancelling = True
             self._pty_prompt = None
             self._askpass_requests.clear()
             self._prompt_in_terminal = False
             self._render_decision()
-            self._set_state("warning", "Stopping Topgrade…", "")
+            self._set_state("warning", "Stopping Topgrade…", "", window="Stopping the update")
             self._btn_cancel.setEnabled(False)
             self._session.cancel()
 
     def _set_stopped_controls(self) -> None:
         self._btn_hide.hide()
-        self._btn_cancel.setEnabled(True)
-        self._btn_cancel.setText("Close")
-        self._btn_cancel.setProperty("class", None)
-        self._btn_cancel.style().unpolish(self._btn_cancel)
-        self._btn_cancel.style().polish(self._btn_cancel)
+        self._btn_cancel.hide()
+        self._btn_close.setEnabled(True)
+        self._btn_close.setDefault(False)
+        set_plain(self._btn_close)
 
     def _show_run_warning(self, message: str) -> None:
         if message not in self._run_warnings:
@@ -1028,8 +1284,8 @@ class RunWindow(QMainWindow):
                 self._btn_run_real.show()
                 self._btn_run_real.setDefault(True)
             else:
-                self._btn_cancel.setDefault(True)
-                set_primary(self._btn_cancel)
+                self._btn_close.setDefault(True)
+                set_primary(self._btn_close)
         else:
             self._progress.hide()
             failed = self._failed_step or self._current_step
@@ -1041,7 +1297,10 @@ class RunWindow(QMainWindow):
             self._set_state("failed", f"{run_name} failed", summary)
             self._subtitle_label.setToolTip(self._failure_reason(full=True) or "")
             self._btn_try_again.show()
-            self._btn_diagnose.setDefault(True)
+            # One default for keyboard and mouse alike; Diagnose stays secondary.
+            self._btn_try_again.setDefault(True)
+            self._diagnosable = True
+            self._refresh_diagnose_visibility()
             notice = f"{run_name} failed"
         self._notify_if_unseen(notice, f"{summary}\n{self._scope}")
         self._emit_finished(event.returncode)
@@ -1076,8 +1335,9 @@ class RunWindow(QMainWindow):
             if self._steps[name].status in {"pending", "running"}:
                 item = self._step_items.get(name)
                 if item is not None:
-                    item.setText(f"{name}\nEnded")
-                    item.setIcon(status_pixmap("skipped", ICON_SM))
+                    icon_kind, word = _STEP_STATUS["ended"]
+                    item.setText(f"{name}\n{word}")
+                    item.setIcon(status_pixmap(icon_kind, ICON_SM))
             else:
                 self._update_step_item(name)
 
@@ -1089,12 +1349,17 @@ class RunWindow(QMainWindow):
             save_window_state(None, "run_window/diagnose", self._splitter)
             self._diagnose.hide()
             self._splitter.setSizes([1000, 0])
+            self._refresh_diagnose_visibility()
             return
         self._diagnose.show()
         if restore_window_state(None, "run_window/diagnose", self._splitter):
             return
         total = max(1, sum(self._splitter.sizes()) or self._splitter.height())
         self._splitter.setSizes([int(total * 0.62), int(total * 0.38)])
+
+    def _refresh_diagnose_visibility(self) -> None:
+        """Offer Diagnose after a failed run, or while its drawer is open to close it."""
+        self._btn_diagnose.setVisible(self._diagnosable or not self._diagnose.isHidden())
 
     def shutdown(self) -> None:
         """Stop any running session and close for real (used on app quit)."""
@@ -1104,7 +1369,9 @@ class RunWindow(QMainWindow):
 
     def keyPressEvent(self, event: QKeyEvent) -> None:  # noqa: N802
         # Terminal keys must still reach the PTY when Verbose has focus.
-        if event.key() == Qt.Key.Key_Escape and not self.is_active:
+        if event.key() == Qt.Key.Key_Escape and not self._escape_is_taken():
+            # After the run this closes the window. While it runs the same
+            # request only hides it (see closeEvent), exactly as the ✕ does.
             self.close()
             return
         if event.key() in {Qt.Key.Key_Return, Qt.Key.Key_Enter} and self._decision is not None:
@@ -1113,6 +1380,15 @@ class RunWindow(QMainWindow):
                 focus.click()
                 return
         super().keyPressEvent(event)
+
+    def _escape_is_taken(self) -> bool:
+        """During a run, Esc belongs to the terminal or to a question waiting for an answer."""
+        if not self.is_active:
+            return False
+        focus = self.focusWidget()
+        if focus is not None and self._term.isAncestorOf(focus):
+            return True
+        return self._pty_prompt is not None or bool(self._askpass_requests)
 
     def closeEvent(self, event: QCloseEvent) -> None:  # noqa: N802
         save_window_state(self, "run_window", self._body)

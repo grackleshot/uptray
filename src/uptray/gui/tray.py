@@ -11,20 +11,19 @@ from datetime import date, datetime, timedelta
 from functools import partial
 from pathlib import Path
 from threading import Event, Thread
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 if TYPE_CHECKING:
     from collections.abc import Callable
 
 from PySide6.QtCore import QFileSystemWatcher, QSocketNotifier, QThread, QTimer, Signal, Slot
-from PySide6.QtGui import QAction, QIcon
+from PySide6.QtGui import QAction, QIcon, QPalette
 from PySide6.QtWidgets import QApplication, QDialog, QMenu, QMessageBox, QSystemTrayIcon
 
 from uptray.core.arch_news import NewsItem, fetch_news, new_items, newest_marker
 from uptray.core.checkers import check_all, find_terminal, has_package_sources, total_updates
 from uptray.core.config import load_config, save_config
 from uptray.core.history import parse_pacman_log
-from uptray.core.links import upstream_url
 from uptray.core.logging import get_logger
 from uptray.core.maintenance import maintenance_summary
 from uptray.core.models import CheckResult, Config
@@ -44,6 +43,7 @@ from uptray.core.state import (
     parse_snooze,
     save_state,
 )
+from uptray.core.text import count
 from uptray.gui.dialog import (
     HistoryDialog,
     MaintenanceDialog,
@@ -73,7 +73,6 @@ from uptray.gui.tray_logic import (
 APP_NAME = "Uptray"
 APP_ID = "uptray"
 _ICON_NAME = "uptray"
-_MAX_MENU_PACKAGES = 15
 _MAX_NEWS_ITEMS = 8
 _CHECK_SHUTDOWN_TIMEOUT_MS = 10_000
 
@@ -145,9 +144,11 @@ class Tray(QSystemTrayIcon):
         self._check_thread: CheckThread | None = None
         self._check_superseded = False
         self._verifying = False
+        self._verifying_real = False
         self._offline = False
         self._closing = False
         self._run_window: RunWindow | None = None
+        self._updates_dialog: UpdatesDialog | None = None  # open only during its exec()
 
         # Persistent state: restore snooze and notification dedup count.
         self._state: AppState = load_state(state_path)
@@ -212,14 +213,26 @@ class Tray(QSystemTrayIcon):
             self._update_status_action()
             self._update_tooltip()
         self.setIcon(self._icon_cache.idle())
+        # The icon is painted in the theme's colours, so it follows a light/dark switch.
+        app = QApplication.instance()
+        if app is not None:
+            cast(QApplication, app).paletteChanged.connect(self._on_palette_changed)
 
         # Initial check after 3 seconds
         QTimer.singleShot(3000, self._start_check)
+
+    @Slot(QPalette)
+    def _on_palette_changed(self, _palette: QPalette) -> None:
+        """Redraw the tray icon with the new theme's tokens."""
+        self._refresh_icon(
+            self._package_total(), is_reboot_pending(self._updates_by_source()), self._results
+        )
 
     # ------------------------------------------------------------------
     # Menu construction
 
     def _build_menu(self) -> None:
+        """Rebuild the menu. Rows keep their places; only the news and run rows come and go."""
         apply_theme(self._menu)
         self._menu.clear()
         self._action_status = self._menu.addAction("Idle")
@@ -227,48 +240,49 @@ class Tray(QSystemTrayIcon):
         status_font = self._action_status.font()
         status_font.setBold(True)
         self._action_status.setFont(status_font)
-        self._menu.addSeparator()
-        self._add_action("Check Now", "view-refresh", self._check_now)
-        self._add_action("View Updates", "software-updates-available", self._show_updates)
-        package_total = self._package_total()
-        if package_total > 0 and not self._verifying:
-            self._add_action(
-                "Preview Updates (Dry Run)", "document-print-preview", self._preview_topgrade
-            )
-            self._menu.addSeparator()
-            for result in self._results:
-                if result.updates and result.source != "reboot":
-                    self._add_source_menu(result)
-
-        if self._news_items:
-            self._menu.addSeparator()
-            self._add_news_menu()
-
-        self._menu.addSeparator()
         self._action_open_run = self._add_action(
             "Open current run", "window-restore", self._open_current_run
         )
         self._action_open_run.setVisible(self._active_run() is not None)
-        run_action = self._add_action("Run Topgrade", "system-run", self._run_topgrade)
+        self._menu.addSeparator()
+        self._action_check = self._add_action("Check now", "view-refresh", self._check_now)
+        self._add_action("View updates", "software-updates-available", self._show_updates)
+        run_action = self._add_action("Update now", "system-run", self._run_topgrade)
         run_font = run_action.font()
         run_font.setBold(True)
         run_action.setFont(run_font)
-        self._add_action("Run in Terminal", "utilities-terminal", self._run_topgrade_terminal)
+        self._add_action("Update in terminal", "utilities-terminal", self._run_topgrade_terminal)
+        self._add_action("Preview updates", "document-print-preview", self._preview_topgrade)
+        if self._news_items:
+            # Browsing packages belongs to the updates dialog; news is the one submenu.
+            self._menu.addSeparator()
+            self._add_news_menu()
         self._menu.addSeparator()
-        self._add_action("Update History…", "document-open-recent", self._show_history)
+        self._add_action("Update history…", "document-open-recent", self._show_history)
         self._add_action("Maintenance…", "user-trash", self._check_maintenance)
         self._add_action("Settings…", "preferences-system", self._open_settings)
-        self._menu.addSeparator()
-        snooze_menu = self._menu.addMenu("Snooze")
-        snooze_menu.addAction("Snooze 1 hour", lambda: self._snooze(1))
-        snooze_menu.addAction(
-            f"Snooze {self._cfg.tray.snooze_hours} hours",
-            lambda: self._snooze(self._cfg.tray.snooze_hours),
+        self._snooze_menu = self._menu.addMenu("Snooze")
+        self._snooze_menu.addAction("Snooze 1 hour", lambda: self._snooze(1))
+        hours = self._cfg.tray.snooze_hours
+        if hours != 1:  # a setting of 1 is the entry just above; do not list it twice
+            self._snooze_menu.addAction(
+                f"Snooze {count(hours, 'hour')}", lambda: self._snooze(hours)
+            )
+        self._snooze_menu.addAction("Snooze until tomorrow", self._snooze_until_tomorrow)
+        # The same row with the opposite meaning, once a snooze is on.
+        self._action_cancel_snooze = self._add_action(
+            "Cancel snooze", "process-stop", lambda: self._snooze(None)
         )
-        snooze_menu.addAction("Snooze until tomorrow", self._snooze_until_tomorrow)
-        snooze_menu.addAction("Cancel snooze", lambda: self._snooze(None))
         self._menu.addSeparator()
         self._add_action("Quit", "application-exit", self._quit)
+        self._sync_snooze_rows()
+
+    def _sync_snooze_rows(self) -> None:
+        """While snoozed, the Snooze row cancels and Check now says what it does."""
+        snoozed = self._is_snoozed()
+        self._snooze_menu.menuAction().setVisible(not snoozed)
+        self._action_cancel_snooze.setVisible(snoozed)
+        self._action_check.setText("Check now (ends snooze)" if snoozed else "Check now")
 
     def _add_action(self, label: str, icon_name: str, slot: Callable[[], object]) -> QAction:
         """Add a menu action with a themed icon when the platform provides one."""
@@ -278,29 +292,10 @@ class Tray(QSystemTrayIcon):
         self._menu.addAction(action)
         return action
 
-    def _add_source_menu(self, result: CheckResult) -> None:
-        submenu = self._menu.addMenu(f"{result.source} ({len(result.updates)})")
-        for update in result.updates[:_MAX_MENU_PACKAGES]:
-            branch = f" ({update.branch})" if update.branch else ""
-            submenu.addAction(
-                f"{update.name}{branch}",
-                self._package_opener(update.name, result.source),
-            )
-        hidden = len(result.updates) - _MAX_MENU_PACKAGES
-        if hidden > 0:
-            more = submenu.addAction(f"…and {hidden} more")
-            more.setEnabled(False)
-
-    def _package_opener(self, name: str, source: str) -> Callable[[], None]:
-        def _open() -> None:
-            open_url(upstream_url(name, source))
-
-        return _open
-
     def _add_news_menu(self) -> None:
-        label = "Arch News"
+        label = "Arch news"
         if self._news_new_count:
-            label = f"Arch News ({self._news_new_count} new)"
+            label = f"Arch news ({self._news_new_count} new)"
         news_menu = self._menu.addMenu(label)
         for item in self._news_items[:_MAX_NEWS_ITEMS]:
             prefix = "[NEW] " if self._is_news_new(item) else ""
@@ -328,26 +323,32 @@ class Tray(QSystemTrayIcon):
     # ------------------------------------------------------------------
     # Check lifecycle
 
-    def _start_check(self, *, force: bool = False) -> None:
+    def _start_check(self, *, force: bool = False) -> bool:
+        """Start a check unless one is running. Returns whether one is under way."""
         # A stopped thread may still have its finished signal queued on the GUI thread.
-        if self._closing or self._check_thread is not None:
-            return
+        if self._closing:
+            return False
+        if self._check_thread is not None:
+            return True
         if self._is_snoozed() and not (force or self._verifying):
             self._update_status_surfaces()
-            return
+            return False
         if not is_online():
             self._offline = True
             if not self._offline_retry.isActive():
                 self._offline_retry.start(OFFLINE_RETRY_MS)
             self._update_status_surfaces()
-            return
+            return False
         self._offline = False
         self._offline_retry.stop()
-        self.setIcon(self._icon_cache.checking())
         self._check_thread = CheckThread(self._cfg)
         self._check_thread.finished.connect(self._on_check_thread_finished)
         self._update_status_surfaces()
         self._check_thread.start()
+        self._refresh_icon(
+            self._package_total(), is_reboot_pending(self._updates_by_source()), self._results
+        )
+        return True
 
     @Slot()
     def _on_check_thread_finished(self) -> None:
@@ -365,17 +366,23 @@ class Tray(QSystemTrayIcon):
             self._start_check()
             return
         self._verifying = False
+        self._verifying_real = False
         self._on_check_done(thread.results, thread.news)
 
     def _on_run_finished(self, _returncode: int) -> None:
         if self._closing:
             return
+        window = self._run_window
         self._verifying = True
+        # After a preview the list is still true; after an update it no longer is.
+        self._verifying_real = window is None or not window.is_dry_run
         self._check_superseded = self._check_thread is not None
         self._db_debounce.stop()
-        self.setIcon(self._icon_cache.checking())
         self._build_menu()
         self._update_status_surfaces()
+        self._refresh_icon(
+            self._package_total(), is_reboot_pending(self._updates_by_source()), self._results
+        )
         self._start_check()
 
     def _on_check_done(self, results: list[CheckResult], news: object = None) -> None:
@@ -427,6 +434,8 @@ class Tray(QSystemTrayIcon):
         self._persist_state()
         self._build_menu()
         self._update_status_surfaces()
+        if self._updates_dialog is not None:
+            self._updates_dialog.show_results(results, self._last_check)
 
     def _refresh_icon(
         self,
@@ -434,7 +443,10 @@ class Tray(QSystemTrayIcon):
         reboot_pending: bool,
         results: list[CheckResult],
     ) -> None:
-        if self._verifying or self._check_thread is not None or self._active_run() is not None:
+        """Show the last known state. A check under way does not hide it."""
+        busy = self._check_thread is not None or self._active_run() is not None or self._verifying
+        if (self._last_check is None and busy) or self._state_is_changing():
+            # Nothing is known yet, or an update is changing what is true.
             self.setIcon(self._icon_cache.checking())
         elif total > 0:
             self.setIcon(self._icon_cache.updates(total))
@@ -446,6 +458,16 @@ class Tray(QSystemTrayIcon):
             self.setIcon(self._icon_cache.idle())
         else:
             self.setIcon(self._icon_cache.uptodate())
+
+    def _state_is_changing(self) -> bool:
+        """Whether an update is being applied, or the check that follows one is under way.
+
+        A plain check or a preview leaves the list true, so the count stays.
+        """
+        window = self._active_run()
+        if window is not None and not window.is_dry_run:
+            return True
+        return self._verifying and self._verifying_real
 
     # ------------------------------------------------------------------
     # Reboot / maintenance / news
@@ -580,6 +602,7 @@ class Tray(QSystemTrayIcon):
 
     def _update_status_surfaces(self) -> None:
         self._action_open_run.setVisible(self._active_run() is not None)
+        self._sync_snooze_rows()
         self._update_status_action()
         self._update_tooltip()
 
@@ -597,7 +620,7 @@ class Tray(QSystemTrayIcon):
     def _package_status(self) -> str:
         package_total = self._package_total()
         if package_total > 0:
-            return f"{package_total} update(s) available"
+            return f"{count(package_total, 'update')} available"
         failed = any(result.error is not None for result in self._results)
         if has_package_sources(self._results):
             return "Update check failed" if failed else "System is up to date"
@@ -621,21 +644,21 @@ class Tray(QSystemTrayIcon):
             lines.append(self._package_status())
             failed_sources = sum(result.error is not None for result in self._results)
             if self._package_total() > 0 and failed_sources:
-                lines.append(f"{failed_sources} source check(s) failed")
+                lines.append(f"{count(failed_sources, 'source check')} failed")
             if is_reboot_pending(self._updates_by_source()):
                 lines.append("Reboot required")
             counts = format_source_counts(self._results)
             if counts:
                 lines.append(counts)
         if self._news_new_count:
-            lines.append(f"{self._news_new_count} new Arch news item(s)")
+            lines.append(count(self._news_new_count, "new Arch news item"))
         self.setToolTip("\n".join(lines))
 
     def _send_deferred_notification(self, results: list[CheckResult], total: int) -> None:
         self._send_update_notification(
             results,
             summary="Updates available after quiet hours",
-            body=f"{total} update(s) currently available\n{format_source_counts(results)}",
+            body=f"{count(total, 'update')} currently available\n{format_source_counts(results)}",
         )
 
     def _send_update_notification(
@@ -649,9 +672,9 @@ class Tray(QSystemTrayIcon):
         send_notification(
             results,
             actions=[
-                ("run_topgrade", "Run Topgrade"),
+                ("view_updates", "View updates"),
+                ("run_topgrade", "Update now"),
                 ("snooze", "Snooze"),
-                ("dismiss", "Dismiss"),
             ],
             summary=summary,
             body=body,
@@ -664,6 +687,8 @@ class Tray(QSystemTrayIcon):
         """Handle action buttons selected from a desktop notification."""
         if action_id == "run_topgrade":
             self._run_topgrade()
+        elif action_id == "view_updates":
+            self._show_updates()
         elif action_id == "snooze":
             self._snooze(self._cfg.tray.snooze_hours)
 
@@ -688,7 +713,7 @@ class Tray(QSystemTrayIcon):
         status = self._package_status()
         failed_sources = sum(result.error is not None for result in self._results)
         if self._package_total() > 0 and failed_sources:
-            status += f"; {failed_sources} source(s) failed"
+            status += f"; {count(failed_sources, 'source')} failed"
         if is_reboot_pending(self._updates_by_source()):
             status += " · Reboot required"
         status = f"{status} — Last check {self._last_check.strftime('%H:%M')}"
@@ -736,11 +761,15 @@ class Tray(QSystemTrayIcon):
         save_state(self._state, self._state_path)
 
     def _check_now(self) -> None:
+        self._force_check()
+
+    def _force_check(self) -> bool:
+        """Check now, snooze notwithstanding. Returns whether a check is under way."""
         if self._is_snoozed():
             self._snooze_until = None
             self._snooze_timer.stop()
             self._notification_engine.reset_deduplication()
-        self._start_check()
+        return self._start_check()
 
     def _on_snooze_expired(self) -> None:
         self._snooze_until = None
@@ -765,26 +794,41 @@ class Tray(QSystemTrayIcon):
     # Windows and actions
 
     def _show_updates(self) -> None:
-        if self._verifying:
-            send_message(
-                "Verifying updates", "Package results will be available after the check."
-            )
+        """Open the updates dialog. It stays open across checks and follows their results."""
+        if self._updates_dialog is not None:
+            # Already open behind another click: bring it forward instead of stacking one.
+            self._updates_dialog.showNormal()
+            self._updates_dialog.raise_()
+            self._updates_dialog.activateWindow()
             return
-        has_errors = any(result.error is not None for result in self._results)
-        reboot_pending = is_reboot_pending(self._updates_by_source())
-        if not (total_updates(self._results) or has_errors or reboot_pending):
-            if self._last_check is None:
-                send_message("No results yet", "Choose Check Now to check for package updates.")
-            elif not has_package_sources(self._results):
-                send_message("No package sources checked", "Check your update source settings.")
-            else:
-                send_message("No updates", "Your system is up to date.")
-            return
-        dlg = UpdatesDialog(self._results)
+        dlg = UpdatesDialog(self._results, checked_at=self._last_check)
         dlg.set_on_run(self._run_topgrade)
         dlg.set_on_preview(self._preview_topgrade)
         dlg.set_on_run_only(self._run_topgrade)
-        dlg.exec()
+        dlg.set_on_check(self._check_from_dialog)
+        dlg.set_on_settings(self._open_settings)
+        if self._verifying:
+            # The list from before the run no longer applies; wait for the fresh check.
+            dlg.show_checking("offline" if self._offline else None)
+        elif self._last_check is None and self._check_thread is not None:
+            dlg.show_checking()
+        self._updates_dialog = dlg
+        try:
+            dlg.exec()
+        finally:
+            self._updates_dialog = None
+            dlg.deleteLater()
+
+    def _check_from_dialog(self) -> None:
+        """Start the check an open updates dialog asked for, or say why none can run."""
+        dlg = self._updates_dialog
+        if dlg is None:
+            return
+        if self._active_run() is not None:
+            # A result now would describe the system mid-update and be dropped.
+            dlg.show_checking("update")
+            return
+        dlg.show_checking(None if self._force_check() else "offline")
 
     def _show_history(self) -> None:
         try:
@@ -802,9 +846,8 @@ class Tray(QSystemTrayIcon):
         if findings:
             self._state.maintenance_check_date = date.today().isoformat()
             self._persist_state()
-            MaintenanceDialog(findings).exec()
-        else:
-            self._send_message("No maintenance needed", "Your system looks clean.")
+        # Opened for a clean system too: a balloon can be configured away, a window cannot.
+        MaintenanceDialog(findings).exec()
 
     def _open_settings(self) -> None:
         # Reload so a run-window mode toggle (or other writer) is not overwritten.
@@ -841,7 +884,7 @@ class Tray(QSystemTrayIcon):
 
     def _preview_topgrade(self) -> None:
         self._open_run_window(
-            ["--dry-run"], title="Uptray — Dry Run", requested_dry_run=True
+            ["--dry-run"], title="Uptray — Preview", requested_dry_run=True
         )
 
     def _run_topgrade_terminal(self) -> None:
@@ -874,9 +917,10 @@ class Tray(QSystemTrayIcon):
             return
         active = "preview" if window.is_dry_run else "update"
         asked = "preview" if requested_dry_run else "update"
+        article = "An" if active == "update" else "A"
         self.showMessage(
             APP_NAME,
-            f"A {active} is already running, so this {asked} was not started.",
+            f"{article} {active} is already running, so this {asked} was not started.",
             QSystemTrayIcon.MessageIcon.Information,
             5000,
         )
@@ -925,7 +969,9 @@ class Tray(QSystemTrayIcon):
         window.monitor_status_changed.connect(self._on_monitor_status_changed)
         window.closed.connect(partial(self._on_run_window_closed, window))
         if window.is_active:
-            self.setIcon(self._icon_cache.checking())
+            self._refresh_icon(
+                self._package_total(), is_reboot_pending(self._updates_by_source()), self._results
+            )
         self._update_status_surfaces()
         window.show()
 

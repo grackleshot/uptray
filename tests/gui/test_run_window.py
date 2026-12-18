@@ -8,8 +8,12 @@ import pytest
 
 pytest.importorskip("PySide6")
 
+from PySide6.QtGui import QColor  # noqa: E402
+from PySide6.QtWidgets import QWidget  # noqa: E402
+
 from uptray.core.models import Config  # noqa: E402
 from uptray.gui.run_window import RunWindow  # noqa: E402
+from uptray.gui.style import colors  # noqa: E402
 
 
 def _command(tmp_path: Path, body: str, *, name: str = "fixture.sh") -> list[str]:
@@ -53,7 +57,7 @@ def test_run_window_mode_toggle_switches_stack(qapp, tmp_path, monkeypatch) -> N
     window.close()
 
 
-def test_run_window_failed_run_enables_diagnose_default(
+def test_failed_run_makes_try_again_the_default_and_offers_diagnose(
     qapp,
     qtbot,
     tmp_path,
@@ -64,12 +68,81 @@ def test_run_window_failed_run_enables_diagnose_default(
         Config(run_mode="simple"),
         command=_fake_command(tmp_path, fail=True),
     )
+    assert window._btn_diagnose.isHidden()  # nothing has failed yet
     window.show()
     qtbot.waitUntil(lambda: window._returncode is not None, timeout=5000)
     assert window._returncode not in (None, 0)
-    assert window._btn_diagnose.isDefault()
+    assert window._btn_try_again.isDefault()
+    assert not window._btn_diagnose.isDefault()
+    assert not window._btn_diagnose.isHidden()
     window._toggle_diagnose()
     assert not window._diagnose.isHidden()
+    window.close()
+
+
+def test_successful_and_cancelled_runs_do_not_offer_diagnose(
+    qapp, qtbot, tmp_path, monkeypatch  # noqa: ANN001
+) -> None:
+    from PySide6.QtWidgets import QMessageBox
+
+    window = RunWindow(
+        Config(run_mode="simple"),
+        command=_slow_command(tmp_path),
+        runs_dir=tmp_path / "runs",
+    )
+    monkeypatch.setattr(QMessageBox, "question", lambda *_a, **_k: QMessageBox.StandardButton.Yes)
+    window.show()
+    assert window._btn_diagnose.isHidden()
+    qtbot.waitUntil(lambda: window._current_step == "Slow", timeout=5000)
+    window._cancel()
+    assert window.windowTitle() == "Stopping the update — Uptray"
+    qtbot.waitUntil(lambda: window._returncode is not None)
+    assert window.windowTitle() == "Update cancelled — Uptray"
+    assert window._btn_diagnose.isHidden()
+    window.shutdown()
+
+    done = RunWindow(
+        Config(run_mode="simple"), command=_fake_command(tmp_path), runs_dir=tmp_path / "runs"
+    )
+    qtbot.waitUntil(lambda: done._returncode is not None, timeout=5000)
+    assert done._returncode == 0
+    assert done._btn_diagnose.isHidden()
+    assert done._btn_close.isDefault()
+    done.close()
+
+
+def test_open_diagnose_drawer_keeps_its_toggle_until_closed(
+    qapp, qtbot, tmp_path, monkeypatch  # noqa: ANN001
+) -> None:
+    window = RunWindow(
+        Config(run_mode="simple"),
+        command=_fake_command(tmp_path, fail=True),
+        runs_dir=tmp_path / "runs",
+    )
+    window.show()
+    qtbot.waitUntil(lambda: window._returncode is not None, timeout=5000)
+    window._toggle_diagnose()
+    assert not window._diagnose.isHidden()
+    # Retrying replaces the failure, but the open drawer must stay closable.
+    monkeypatch.setattr(window, "_start", lambda: None)
+    window._try_again()
+
+    assert not window._btn_diagnose.isHidden()
+    window._toggle_diagnose()
+    assert window._diagnose.isHidden()
+    assert window._btn_diagnose.isHidden()
+    window.shutdown()
+
+
+def test_diagnose_drawer_says_what_leaves_the_machine(qapp, tmp_path) -> None:  # noqa: ANN001
+    from PySide6.QtWidgets import QLabel
+
+    window = RunWindow(
+        Config(run_mode="simple"), command=_fake_command(tmp_path), runs_dir=tmp_path / "runs"
+    )
+    text = " ".join(label.text() for label in window._diagnose.findChildren(QLabel))
+
+    assert "sends what it reads to its provider" in text
     window.close()
 
 
@@ -220,13 +293,21 @@ def test_confirmed_cancel_is_not_reported_as_a_failure(
     assert "Update failed" not in [summary for summary, _body in sent_messages]
 
 
-def test_escape_closes_only_when_finished(qapp, qtbot, tmp_path) -> None:  # noqa: ANN001
+def test_escape_hides_a_running_window_and_closes_a_finished_one(
+    qapp, qtbot, tmp_path, sent_messages  # noqa: ANN001
+) -> None:
     from PySide6.QtCore import Qt
     from PySide6.QtTest import QTest
 
     running = _running_window(qtbot, tmp_path)
     QTest.keyClick(running, Qt.Key.Key_Escape)
-    assert running.isVisible()
+    assert running.isHidden()  # the same as the ✕: out of sight, the update goes on
+    assert running.is_active
+    still_running = (
+        "Still running in the background",
+        "Choose Open current run in the tray to bring the window back.",
+    )
+    assert still_running in sent_messages
     running.shutdown()
 
     done = RunWindow(
@@ -236,6 +317,99 @@ def test_escape_closes_only_when_finished(qapp, qtbot, tmp_path) -> None:  # noq
     qtbot.waitUntil(lambda: done._returncode is not None, timeout=5000)
     QTest.keyClick(done, Qt.Key.Key_Escape)
     assert not done.isVisible()
+
+
+def test_escape_stays_with_a_pending_question(
+    qapp, qtbot, tmp_path, monkeypatch  # noqa: ANN001
+) -> None:
+    """A question waiting for an answer keeps the window; Esc must not hide it."""
+    from PySide6.QtCore import Qt
+    from PySide6.QtTest import QTest
+
+    from uptray.core.topgrade_session import PromptRequest
+
+    window = _running_window(qtbot, tmp_path)
+    monkeypatch.setattr(window, "confirm_stop", lambda: False)
+    window._on_session_event(
+        PromptRequest(question="Replace firefox with the newer version? [Y/n] ")
+    )
+
+    QTest.keyClick(window, Qt.Key.Key_Escape)
+
+    assert not window.isHidden()
+    window.shutdown()
+
+
+def _footer_buttons(window: RunWindow) -> list:  # noqa: ANN201
+    """The footer's visible buttons from left to right."""
+    from PySide6.QtCore import QPoint
+
+    buttons = [
+        button
+        for button in (
+            window._btn_cancel,
+            window._btn_try_again,
+            window._btn_run_real,
+            window._btn_hide,
+            window._btn_close,
+        )
+        if not button.isHidden()
+    ]
+    return sorted(buttons, key=lambda button: button.mapTo(window, QPoint(0, 0)).x())
+
+
+def test_footer_keeps_its_slots(qapp, qtbot, tmp_path, monkeypatch) -> None:  # noqa: ANN001
+    """Stop keeps the left and Close the right; only what they may do changes."""
+    from PySide6.QtCore import QPoint
+
+    window = _running_window(qtbot, tmp_path)
+    running = _footer_buttons(window)
+    assert [button.text() for button in running] == ["Stop update", "Hide to tray", "Close"]
+    assert running[0] is window._btn_cancel
+    assert running[-1] is window._btn_close
+    assert not window._btn_close.isEnabled()  # a running update can only be hidden
+    close_x = running[-1].mapTo(window, QPoint(0, 0)).x()
+
+    monkeypatch.setattr(window, "confirm_stop", lambda: True)
+    window._cancel()
+    qtbot.waitUntil(lambda: window._returncode is not None, timeout=5000)
+
+    stopped = _footer_buttons(window)
+    assert [button.text() for button in stopped] == ["Try again", "Close"]
+    assert stopped[-1] is window._btn_close
+    assert window._btn_close.isEnabled()
+    assert stopped[-1].mapTo(window, QPoint(0, 0)).x() == close_x
+    window.close()
+
+
+def test_stopping_a_preview_asks_nothing(qapp, qtbot, tmp_path, monkeypatch) -> None:  # noqa: ANN001
+    """A preview changes nothing on the system, so stopping it is not confirmed."""
+    from PySide6.QtWidgets import QMessageBox
+
+    asked: list[str] = []
+
+    def refuse(*args: object, **_kwargs: object) -> QMessageBox.StandardButton:
+        asked.append(str(args[1]))
+        return QMessageBox.StandardButton.No
+
+    monkeypatch.setattr(QMessageBox, "question", refuse)
+    window = RunWindow(
+        Config(run_mode="simple"),
+        command=_slow_command(tmp_path),
+        extra_args=["--dry-run"],
+        on_run_for_real=lambda: None,
+        runs_dir=tmp_path / "runs",
+    )
+    window.show()
+    qtbot.waitUntil(lambda: window._current_step == "Slow", timeout=5000)
+    assert window._btn_cancel.text() == "Stop preview"
+
+    window._btn_cancel.click()
+
+    assert asked == []
+    qtbot.waitUntil(lambda: window._returncode is not None, timeout=5000)
+    assert window.monitor_status == "Preview cancelled"
+    window.close()
 
 
 def test_hidden_window_notifies_once_on_finish(
@@ -396,6 +570,8 @@ def test_silent_step_gets_no_output_hint(qapp, qtbot, tmp_path) -> None:  # noqa
     window._refresh_subtitle()
 
     assert "no output for 3:20" in window._subtitle_label.text()
+    assert "left" not in window._subtitle_label.text()
+    assert "left" not in window.monitor_status
     window.shutdown()
 
 
@@ -408,9 +584,11 @@ def test_typed_prompt_answer_is_sent_to_terminal(qapp, tmp_path) -> None:  # noq
     written: list[str] = []
     window._pty_write = written.append  # type: ignore[method-assign]
 
-    window._on_session_event(PromptRequest(question="Quit: [v/s/r/o/q]", free_text=True))
+    question = "Packages to exclude (eg: 1 2 3, 1-3 or ^4) ==> "
+    window._on_session_event(PromptRequest(question=question, free_text=True))
     assert not window._prompt_input.isHidden()
     assert window._btn_prompt_yes.isHidden()
+    assert not window._prompt_key_buttons  # no keys advertised, so nothing to click
     window._prompt_input.setText("s")
     window._send_prompt_text()
 
@@ -419,17 +597,26 @@ def test_typed_prompt_answer_is_sent_to_terminal(qapp, tmp_path) -> None:  # noq
     window.close()
 
 
-def test_prompt_brings_back_a_hidden_window(qapp, tmp_path) -> None:  # noqa: ANN001
+def test_prompt_brings_back_a_hidden_window(qapp, tmp_path, monkeypatch) -> None:  # noqa: ANN001
+    """It comes back without taking the keyboard, which the window manager may refuse anyway."""
+    from PySide6.QtCore import Qt
+
     from uptray.core.topgrade_session import PromptRequest
 
     window = RunWindow(
         Config(run_mode="simple"), command=_fake_command(tmp_path), runs_dir=tmp_path / "runs"
     )
+    grabs: list[str] = []
+    monkeypatch.setattr(window, "activateWindow", lambda: grabs.append("activate"))
+    monkeypatch.setattr(window, "raise_", lambda: grabs.append("raise"))
     assert window.isHidden()
 
     window._on_session_event(PromptRequest(question="Continue? [y/N]:"))
 
     assert window.isVisible()
+    assert grabs == []
+    assert not window.testAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
+    assert window.focusWidget() is window._btn_prompt_no  # ready for when it is activated
     window.shutdown()
 
 
@@ -451,9 +638,12 @@ def test_operation_progress_resets_between_steps(qapp, tmp_path, monkeypatch) ->
     updates: list[float | None] = []
     monkeypatch.setattr(window._task_progress, "update", updates.append)
     window._apply_step(StepEvent("System update", "running", latest_line="integrity 43%"))
+    assert window._progress.maximum() == 0  # one sample is not yet a trend
+    assert updates[-1] is None
+    window._apply_step(StepEvent("System update", "running", latest_line="integrity 61%"))
     assert window._progress.maximum() == 100
-    assert window._progress.value() == 43
-    assert updates[-1] == 0.43
+    assert window._progress.value() == 61
+    assert updates[-1] == 0.61
     window._apply_step(StepEvent("Flatpak", "running", latest_line="Starting…"))
     assert window._progress.maximum() == 0
     assert updates[-1] is None
@@ -475,11 +665,49 @@ def test_carriage_return_stream_updates_both_progress_indicators(
     state = _ParserState()
     for event in parse_topgrade_chunk(state, "── System update ──\n"):
         window._on_session_event(event)
-    for percent in (10, 50, 100):
+    for percent in (10, 50, 80, 100):
         for event in parse_topgrade_chunk(state, f"\rchecking integrity {percent}%"):
             window._on_session_event(event)
-        assert window._progress.value() == percent
-        assert updates[-1] == percent / 100
+        if percent in (10, 100):
+            # The first sample and a finished operation are not progress.
+            assert window._progress.maximum() == 0
+            assert updates[-1] is None
+        else:
+            assert window._progress.value() == percent
+            assert updates[-1] == percent / 100
+    window.close()
+
+
+def test_progress_ignores_finished_files_and_stray_figures(
+    qapp, tmp_path, monkeypatch  # noqa: ANN001
+) -> None:
+    """One "100%" per downloaded file must not read as a finished update."""
+    from uptray.core.topgrade_session import StepEvent
+
+    window = RunWindow(Config(), command=_fake_command(tmp_path))
+    updates: list[float | None] = []
+    monkeypatch.setattr(window._task_progress, "update", updates.append)
+
+    def feed(line: str, expected: int | None) -> None:
+        window._apply_step(StepEvent("System update", "running", latest_line=line))
+        if expected is None:
+            assert window._progress.maximum() == 0  # busy
+            assert updates[-1] is None
+        else:
+            assert window._progress.value() == expected
+            assert updates[-1] == expected / 100
+
+    # pacman's repo sync ends every line with 100%.
+    feed("core   156.2 KiB   284 KiB/s 00:01 [######################] 100%", None)
+    feed("extra 1846.9 KiB   12.3 MiB/s 00:01 [######################] 100%", None)
+    feed("Packages (14) Upgrade, (2) New", None)
+    # A real indicator climbs; a drop means the next file started over.
+    feed("linux 134.2 MiB  12.30 MiB/s 00:11 [##################-----]  73%", None)
+    feed("linux 176.9 MiB  12.30 MiB/s 00:06 [###########################]  91%", 91)
+    feed("mesa   3.1 MiB  12.30 MiB/s 00:01 [####----------------------]  17%", None)
+    feed("mesa   4.9 MiB  12.30 MiB/s 00:01 [########------------------]  31%", 31)
+    # A figure inside a sentence is not a progress indicator.
+    feed("build is using 88% of its disk quota", None)
     window.close()
 
 
@@ -518,6 +746,7 @@ def test_hidden_retry_restores_window_and_keyboard_answers_original_child(
     window._tick()
     assert window.isVisible()
     assert window.monitor_status == "Waiting for your answer · Flatpak"
+    assert window.windowTitle() == "Waiting for your answer — Uptray"
     assert window._prompt_label.text() == "Retry the Flatpak step?"
     assert "remote repository" in window._prompt_detail.text()
     assert window.focusWidget() is window._btn_retry
@@ -576,10 +805,135 @@ def test_simple_monitor_keeps_wrapped_activity_and_prompt_available(
     assert window._elapsed_label.isVisible()
     assert window._activity.isVisible()
     assert "see the end" in window._activity.toPlainText()
-    assert window._activity.document().firstBlock().layout().lineCount() > 1
+    block = window._activity.document().firstBlock()
+    while "see the end" not in block.text():
+        block = block.next()
+    assert block.layout().lineCount() > 1
     assert window._activity.horizontalScrollBar().maximum() == 0
     assert window._btn_prompt_yes is window.focusWidget()
     window.shutdown()
+
+
+def test_the_activity_ring_takes_its_room_from_the_margin_not_the_text(
+    qapp, qtbot, tmp_path
+) -> None:
+    """The focus ring cost the activity text 4px of width. It is drawn in the
+    page's margin now: the text column is the page between its 16px margins, as
+    wide as it was before the ring, and it still lines up under the heading."""
+    from PySide6.QtCore import QPoint
+    from PySide6.QtGui import QTextBlock, QTextDocument
+    from PySide6.QtWidgets import QLabel, QPlainTextEdit
+
+    from uptray.core.topgrade_session import StepEvent
+
+    window = _running_window(qtbot, tmp_path)
+    window.resize(1000, 700)
+    qapp.processEvents()
+    long_line = " ".join(f"package-name-{number:02d}" for number in range(40))
+    window._on_session_event(StepEvent("Slow", "running", latest_line=long_line))
+    qapp.processEvents()
+
+    activity = window._activity
+    page = activity.parentWidget()
+    margin = round(activity.document().documentMargin())
+    block = activity.document().find("package-name-00").block()
+    # The same line in a plain document as wide as the page between its margins.
+    reference = QTextDocument()
+    reference.setDefaultFont(activity.font())
+    option = reference.defaultTextOption()
+    option.setWrapMode(activity.wordWrapMode())
+    reference.setDefaultTextOption(option)
+    reference.setPlainText(block.text())
+    reference.setTextWidth(page.contentsRect().width() - 32 - 2 * margin)
+    reference.documentLayout().documentSize()  # a plain document lays out on demand
+
+    def lines(laid_out: QTextBlock) -> list[tuple[int, float]]:
+        layout = laid_out.layout()
+        return [
+            (layout.lineAt(i).textStart(), layout.lineAt(i).naturalTextWidth())
+            for i in range(layout.lineCount())
+        ]
+
+    def text_left(view: QPlainTextEdit) -> int:
+        viewport = view.viewport().mapTo(page, QPoint(0, 0)).x()
+        return viewport + margin
+
+    heading = page.findChild(QLabel)
+    assert heading is not None
+    wrapped = lines(block)
+    assert len(wrapped) > 3
+    assert wrapped == lines(reference.firstBlock())
+    assert activity.viewport().width() - 2 * margin == reference.textWidth()
+    assert text_left(activity) - (heading.x() + heading.contentsMargins().left()) == margin
+    window.shutdown()
+
+
+def test_activity_reads_oldest_first_and_follows_the_newest_line(qapp, qtbot, tmp_path) -> None:  # noqa: ANN001
+    """The feed read newest first while the Verbose terminal reads oldest first."""
+    from uptray.core.topgrade_session import StepEvent
+
+    window = _running_window(qtbot, tmp_path)
+    try:
+        window._on_session_event(StepEvent("Slow", "running", latest_line="first thing"))
+        window._on_session_event(StepEvent("Slow", "running", latest_line="second thing"))
+        window._on_session_event(StepEvent("Slow", "running", latest_line="third thing"))
+        text = window._activity.toPlainText()
+        assert text.index("first thing") < text.index("second thing") < text.index("third thing")
+
+        bar = window._activity.verticalScrollBar()
+        assert bar.value() == bar.maximum()  # carried along to the newest line
+
+        bar.setValue(0)  # the reader went back to look at something
+        window._on_session_event(StepEvent("Slow", "running", latest_line="fourth thing"))
+        assert bar.value() == 0  # and is left where they are
+    finally:
+        window.shutdown()
+
+
+def test_activity_drops_lines_that_only_show_progress(qapp, qtbot, tmp_path) -> None:  # noqa: ANN001
+    """"43%" and a bar of hashes are a redraw, not news."""
+    from uptray.core.topgrade_session import StepEvent
+
+    window = _running_window(qtbot, tmp_path)
+    try:
+        for noise in ("43%", "[############] 100%", "────────", ""):
+            window._on_session_event(StepEvent("Slow", "running", latest_line=noise))
+        assert [line for _, _, line in window._activity_lines] == ["Started Slow"]
+
+        window._on_session_event(
+            StepEvent("Slow", "running", latest_line="Downloading firefox 45%")
+        )
+        assert "Downloading firefox 45%" in window._activity.toPlainText()
+    finally:
+        window.shutdown()
+
+
+def test_a_progress_line_replaces_itself_and_columns_get_a_monospace_font(
+    qapp, qtbot, tmp_path
+) -> None:  # noqa: ANN001
+    """Per-file download lines moved the feed along; a package table lost its columns."""
+    from PySide6.QtGui import QFontDatabase, QTextDocument
+
+    from uptray.core.topgrade_session import StepEvent
+
+    window = _running_window(qtbot, tmp_path)
+    try:
+        first = "Downloading firefox   45%   12.3 MiB/s   00:12"
+        window._on_session_event(StepEvent("Slow", "running", latest_line=first))
+        second = "Downloading firefox   80%   9.8 MiB/s   00:03"
+        window._on_session_event(StepEvent("Slow", "running", latest_line=second))
+        text = window._activity.toPlainText()
+        assert text.count("Downloading firefox") == 1 and "80%" in text  # one line, moved on
+
+        table = "org.videolan.VLC   stable   u   r   3.0.20   3.0.21   <   1.2 MB"
+        window._on_session_event(StepEvent("Slow", "running", latest_line=table))
+        assert "Downloading firefox" in window._activity.toPlainText()  # a table row stays too
+        document: QTextDocument = window._activity.document()
+        fixed = QFontDatabase.systemFont(QFontDatabase.SystemFont.FixedFont).family()
+        assert document.find(table).charFormat().fontFamilies() == [fixed]
+        assert document.find("Started Slow").charFormat().fontFamilies() != [fixed]
+    finally:
+        window.shutdown()
 
 
 @pytest.mark.parametrize(
@@ -603,7 +957,10 @@ def test_yes_no_prompt_focuses_the_answer_enter_would_give(
     window._on_session_event(PromptRequest(question=question))
 
     expected = window._btn_prompt_yes if default == "yes" else window._btn_prompt_no
+    other = window._btn_prompt_no if default == "yes" else window._btn_prompt_yes
     assert window.focusWidget() is expected
+    assert expected.property("class") == "primary"  # marked as the answer to take
+    assert other.property("class") is None
     window.shutdown()
 
 
@@ -687,3 +1044,308 @@ def test_log_open_failure_prevents_launch_and_reports_startup_error(
     assert not window.is_active
     assert window._btn_try_again.isVisible()
     window.close()
+
+
+def test_header_leads_with_the_state_and_holds_no_brand(
+    qapp, qtbot, tmp_path, monkeypatch  # noqa: ANN001
+) -> None:
+    """The top-left used to be a static "Uptray" block; the state owns that spot now."""
+    from PySide6.QtCore import QPoint
+    from PySide6.QtWidgets import QLabel
+
+    window = RunWindow(
+        Config(run_mode="simple"),
+        command=_fake_command(tmp_path),
+        runs_dir=tmp_path / "runs",
+    )
+    window.show()
+    qtbot.waitUntil(lambda: window._returncode is not None, timeout=5000)
+
+    def pos(widget: QWidget) -> QPoint:
+        return widget.mapTo(window, QPoint(0, 0))
+
+    assert not [label for label in window.findChildren(QLabel) if label.text() == "Uptray"]
+    assert pos(window._state_icon).x() == 16  # nothing sits left of the state
+    assert pos(window._state_label).y() < pos(window._progress).y()
+    assert pos(window._btn_steps).y() < pos(window._progress).y()  # toolbar shares the row
+    assert pos(window._elapsed_label).y() > pos(window._btn_steps).y()  # elapsed sits below it
+    elapsed_right = pos(window._elapsed_label).x() + window._elapsed_label.width()
+    modes = window._mode_verbose.parentWidget()  # the segmented frame around the buttons
+    assert modes is not None
+    toolbar_right = pos(modes).x() + modes.width()
+    assert abs(elapsed_right - toolbar_right) <= 1  # one right edge
+    window.close()
+
+
+def test_checked_toggle_is_a_quiet_on_state_not_the_primary_fill(qapp, qtbot, tmp_path) -> None:  # noqa: ANN001
+    """Steps is a view toggle; filled with accent it read as the main action."""
+    from PySide6.QtGui import QColor
+
+    from uptray.gui.style import colors
+
+    window = RunWindow(
+        Config(run_mode="simple"),
+        command=_fake_command(tmp_path),
+        runs_dir=tmp_path / "runs",
+    )
+    window.show()
+    qtbot.waitUntil(lambda: window._returncode is not None, timeout=5000)
+    assert window._btn_steps.isChecked()
+    image = window._btn_steps.grab().toImage()
+    fill = image.pixelColor(4, image.height() // 2)
+    tokens = colors()
+
+    assert QColor(fill).name() != QColor(tokens["accent"]).name()
+    assert QColor(fill).name() == QColor(tokens["card2"]).name()
+    window.close()
+
+
+def test_same_scope_estimate_and_slow_hint(qapp, qtbot, tmp_path: Path) -> None:  # noqa: ANN001
+    from datetime import datetime, timezone
+
+    from uptray.core.run_metadata import RunMetadata, metadata_path, save_metadata
+    from uptray.core.topgrade_session import StepEvent
+
+    log = tmp_path / "runs" / "previous.log"
+    now = datetime.now(timezone.utc)
+    record = RunMetadata(
+        log, "Full update", now, now, 0, False, False, (), {"Slow": 20, "Next": 60},
+    )
+    save_metadata(metadata_path(log), record)
+    window = _running_window(qtbot, tmp_path)
+    try:
+        assert "about 1 min left" in window._subtitle_label.text()
+        assert "about 1 min left" in window.monitor_status
+        window._step_started -= 45
+        window._tick()
+        assert "usually 20s, now " in window._subtitle_label.text()
+        assert "about 1 min left" in window.monitor_status
+        window._on_session_event(StepEvent("Slow", "ended", duration_s=45))
+        assert window._step_items["Slow"].text() == "Slow\nUnconfirmed · 45s"
+        window._on_session_event(StepEvent("Firmware", "skipped", duration_s=0.0))
+        assert window._step_items["Firmware"].text() == "Firmware\nSkipped"  # "0s" is noise
+    finally:
+        window.shutdown()
+
+
+def test_subtitle_counts_steps_and_the_title_names_the_state(qapp, qtbot, tmp_path) -> None:  # noqa: ANN001
+    """"Step 3" said how far in, not how many were done; the title never changed."""
+    from uptray.core.topgrade_session import StepEvent
+
+    window = _running_window(qtbot, tmp_path)
+    try:
+        # The first step is the whole story, so the subtitle says no more than before.
+        assert window._subtitle_label.text() == "Step 1 · In progress"
+        assert window.windowTitle() == "Updating your computer — Uptray"
+
+        window._on_session_event(StepEvent("Slow", "ended"))
+        window._on_session_event(StepEvent("Second", "running"))
+        assert window._subtitle_label.text() == "Step 2 · 1 done · 1 running"
+
+        window._on_session_event(StepEvent("Second", "failed"))
+        window._on_session_event(StepEvent("Third", "running"))
+        assert window._subtitle_label.text() == "Step 3 · 1 done · 1 running · 1 failed"
+    finally:
+        window.shutdown()
+
+
+def test_window_title_names_how_the_run_ended(qapp, qtbot, tmp_path) -> None:  # noqa: ANN001
+    """The taskbar entry says the state, so a window behind others can be found by it."""
+    failed = RunWindow(
+        Config(run_mode="simple"),
+        command=_fake_command(tmp_path, fail=True),
+        runs_dir=tmp_path / "runs",
+    )
+    qtbot.waitUntil(lambda: failed._returncode is not None, timeout=5000)
+    assert failed.windowTitle() == "Update failed — Uptray"
+    failed.close()
+
+    done = RunWindow(
+        Config(run_mode="simple"), command=_fake_command(tmp_path), runs_dir=tmp_path / "runs"
+    )
+    qtbot.waitUntil(lambda: done._returncode is not None, timeout=5000)
+    assert done.windowTitle() == "Update complete — Uptray"
+    done.close()
+
+    preview = RunWindow(
+        Config(run_mode="simple"),
+        command=_fake_command(tmp_path),
+        extra_args=["--dry-run"],
+        runs_dir=tmp_path / "runs",
+    )
+    qtbot.waitUntil(lambda: preview._returncode is not None, timeout=5000)
+    assert preview.windowTitle() == "Preview complete — Uptray"
+    preview.close()
+
+
+def test_retry_detail_omits_lines_that_are_not_reasons(qapp, qtbot, tmp_path) -> None:  # noqa: ANN001
+    """The retry card used to explain a failure with the step's last output line, "61%"."""
+    from uptray.core.topgrade_session import RetryPrompt, StepEvent
+
+    window = _running_window(qtbot, tmp_path)
+    try:
+        window._on_session_event(StepEvent("Slow", "failed", latest_line="61%"))
+        window._on_session_event(RetryPrompt("Slow"))
+        assert window._prompt_label.text() == "Retry the Slow step?"
+        assert window._prompt_detail.isHidden()
+
+        window._on_session_event(
+            StepEvent(
+                "Slow",
+                "failed",
+                latest_line="61%",
+                reason="Could not reach the remote repository",
+            )
+        )
+        window._render_decision()
+        assert window._prompt_detail.text() == "Could not reach the remote repository"
+    finally:
+        window.shutdown()
+
+
+def test_menu_prompt_offers_a_button_per_key_with_the_tools_own_words(qapp, tmp_path) -> None:  # noqa: ANN001
+    """pacdiff asks with "[v/m/s/r/o/q]"; each key is a button named by the line itself."""
+    from uptray.core.topgrade_session import PromptRequest
+
+    window = RunWindow(
+        Config(run_mode="simple"), command=_fake_command(tmp_path), runs_dir=tmp_path / "runs"
+    )
+    written: list[str] = []
+    window._pty_write = written.append  # type: ignore[method-assign]
+    question = (
+        "(V)iew, (M)erge, (S)kip, (R)emove pacnew, (O)verwrite with pacnew, (Q)uit: "
+        "[v/m/s/r/o/q] "
+    )
+
+    window._on_session_event(PromptRequest(question=question, free_text=True))
+
+    labels = [button.text() for button in window._prompt_key_buttons]
+    assert labels == ["View", "Merge", "Skip", "Remove pacnew", "Overwrite with pacnew", "Quit"]
+    assert window._prompt_hint.isHidden()
+    window._prompt_key_buttons[3].click()
+    assert written == ["r\n"]  # the key, as typing it would send it
+    assert window._prompt_bar.isHidden()
+    assert not window._prompt_key_buttons  # nothing of this menu outlives the question
+    assert window._prompt_input.isHidden()
+    window.close()
+
+
+def test_menu_prompt_without_words_names_its_keys_by_letter(qapp, tmp_path) -> None:  # noqa: ANN001
+    from uptray.core.topgrade_session import PromptRequest
+
+    window = RunWindow(
+        Config(run_mode="simple"), command=_fake_command(tmp_path), runs_dir=tmp_path / "runs"
+    )
+
+    prompt = PromptRequest(question="Which file to use? [v/s/r/o/q] ", free_text=True)
+    window._on_session_event(prompt)
+
+    # Nothing in the line says what the letters mean, so nothing is guessed.
+    assert [button.text() for button in window._prompt_key_buttons] == ["V", "S", "R", "O", "Q"]
+    assert window._prompt_input.isHidden()  # the keys are the whole answer
+    window.close()
+
+
+def test_prompt_that_advertises_a_default_says_what_enter_sends(qapp, tmp_path) -> None:  # noqa: ANN001
+    from uptray.core.topgrade_session import PromptRequest
+
+    window = RunWindow(
+        Config(run_mode="simple"), command=_fake_command(tmp_path), runs_dir=tmp_path / "runs"
+    )
+    window._on_session_event(
+        PromptRequest(
+            question="There are 2 providers for ghc: Enter a number (default=1): ",
+            free_text=True,
+        )
+    )
+
+    assert window._prompt_hint.text() == "Enter alone sends 1, the default."
+    assert not window._prompt_hint.isHidden()
+    assert not window._prompt_key_buttons
+    window.close()
+
+
+def test_a_prompt_on_a_visible_window_neither_raises_nor_activates_it(
+    qapp, qtbot, tmp_path, monkeypatch  # noqa: ANN001
+) -> None:
+    """The taskbar's attention mark replaces the raise and the focus request."""
+    from uptray.core.topgrade_session import PromptRequest
+
+    window = _running_window(qtbot, tmp_path)
+    grabs: list[str] = []
+    monkeypatch.setattr(window, "activateWindow", lambda: grabs.append("activate"))
+    monkeypatch.setattr(window, "raise_", lambda: grabs.append("raise"))
+    try:
+        window._on_session_event(PromptRequest(question="Continue? [y/N]:"))
+
+        assert grabs == []
+        assert window.focusWidget() is window._btn_prompt_no
+    finally:
+        window.shutdown()
+
+
+def _accent_pixels(widget: QWidget, accent: QColor) -> int:
+    """Pixels of *widget* that are exactly the accent colour."""
+    image = widget.grab().toImage()
+    wanted = accent.name()
+    return sum(
+        image.pixelColor(x, y).name() == wanted
+        for x in range(image.width())
+        for y in range(image.height())
+    )
+
+
+def test_the_borderless_views_draw_their_own_focus_ring(qapp, qtbot, tmp_path) -> None:
+    """Their local sheets drop the shared border, so each carries its own focus rule.
+
+    Checked by pixels: an ``outline`` rule looked right in the sheet and painted
+    a quarter of a ring on the steps list and nothing at all on the activity view.
+    """
+    window = _running_window(qtbot, tmp_path)
+    try:
+        accent = QColor(colors()["accent"])
+        for view in (window._step_list, window._activity):
+            assert view.width() > 20, view
+            window.setFocus()
+            qtbot.waitUntil(lambda view=view: not view.hasFocus())
+            before = _accent_pixels(view, accent)
+
+            view.setFocus()
+            qtbot.waitUntil(view.hasFocus)
+
+            # A running step's spinner is accent too; a 2px ring adds far more than that.
+            ring = view.width() + view.height()
+            assert _accent_pixels(view, accent) > before + ring, view
+    finally:
+        window.shutdown()
+
+
+def test_a_step_topgrade_moved_on_from_is_unconfirmed(qapp, qtbot, tmp_path) -> None:
+    """"Done" would claim an outcome Topgrade never gave; the run history says Unconfirmed."""
+    from PySide6.QtGui import QImage
+
+    from uptray.core.topgrade_session import SessionFinished, StepEvent
+    from uptray.gui.icons import status_pixmap
+
+    def mark(name: str) -> QImage:
+        return window._step_items[name].icon().pixmap(16, 16).toImage()
+
+    window = _running_window(qtbot, tmp_path)
+    try:
+        window._on_session_event(StepEvent("Second", "running"))
+        window._on_session_event(StepEvent("Slow", "ended"))
+
+        assert window._step_items["Slow"].text() == "Slow\nUnconfirmed"
+        assert mark("Slow") == status_pixmap("unconfirmed", 16).toImage()
+        assert mark("Slow") != status_pixmap("skipped", 16).toImage()
+        assert mark("Slow") != status_pixmap("done", 16).toImage()
+        lines = [line for _, _, line in window._activity_lines]
+        assert lines[-1] == "Slow ended (unconfirmed)"
+
+        # A step still open when the run ends gets the same word, not a stale "Running…".
+        window._finish(SessionFinished(returncode=0, log_path=tmp_path / "run.log"))
+
+        assert window._step_items["Second"].text() == "Second\nUnconfirmed"
+        assert mark("Second") == status_pixmap("unconfirmed", 16).toImage()
+    finally:
+        window.shutdown()

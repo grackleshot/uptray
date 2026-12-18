@@ -19,22 +19,24 @@ existing topgrade setup when you choose to update.
 
 ## Features
 
-- **System tray applet** with periodic update checking and a badge counter
+- **System tray applet** with periodic update checking. The update count is the icon itself, large enough to read, and it stays put while a check or a preview runs; only an update in progress replaces it with the clock
 - **Multi-source checking**: pacman, AUR (paru/yay/pikaur), Flatpak version and branch, firmware, reboot state — checkers run in parallel
 - **Smart notifications**: deduplication that survives restarts, quiet hours, snooze, desktop action buttons, optional sound, and critical-urgency reboot alerts
 - **Arch news**: reads the [archlinux.org news feed](https://archlinux.org/feeds/news/), flags items published since you last read the news, and opens them from the tray menu
 - **Event-driven checks**: re-checks shortly after the pacman database changes (someone ran an upgrade), after resume from suspend, and skips checks while offline
-- **Post-update maintenance reminders**: orphan packages, unmerged `.pacnew`/`.pacsave` files, oversized package cache — surfaced once per day after an update session ends
-- **Update history** shows pacman transactions in **System log** and monitored sessions in **Runs**. New runs record their scope, exit status, duration, and whether you cancelled. Earlier logs with an uncertain outcome are marked **Unconfirmed**. A failed run opens at its error, and only the newest 50 runs are kept.
-- **Dry-run preview**: launches `topgrade --dry-run` from the tray or dialog; when the preview succeeds, a **Run for real** button starts the actual update
-- **In-app run window** shows the active step, elapsed time, and recent output in Simple view. A pending question brings the decision and its actions into view. Switch to Verbose to use the same live terminal.
+- **Post-update maintenance reminders**: orphan packages, unmerged `.pacnew`/`.pacsave` files, oversized package cache — surfaced once per day after an update session ends. Each finding comes with a **Copy command** button for the command that addresses it (`pacman -Rs` for orphans, `pacdiff`, `paccache -r`) and a line on what that command does; Uptray copies it for a terminal and never runs it
+- **Update history** shows pacman transactions in **System log** and monitored sessions in **Runs**. New runs record their scope, exit status, duration, how long each step took, and whether you cancelled. Earlier logs with an uncertain outcome are marked **Unconfirmed**. A failed run opens at its error, and only the newest 50 runs are kept.
+- **Dry-run preview**: launches `topgrade --dry-run` from the tray or dialog; when the preview succeeds, an **Update now** button starts the actual update
+- **Updates dialog**: **View updates** opens it in every state — up to date, still checking, nothing to check, or with sources that failed — and it follows the next check, so **Check again** shows its result in place
+- **In-app run window** shows the active step, elapsed time, and recent output in Simple view. Activity reads oldest first, like the terminal, and follows its newest line unless you scrolled up; lines that only show a percentage are left out, and output that comes in columns is set in a monospace font so the columns line up. The subtitle counts what finished ("2 done · 1 running") and, once earlier runs of the same scope exist, estimates the time left from their medians and flags a step that runs twice its usual time; finished steps show how long they took, and one Topgrade moved on from without a result is marked Unconfirmed, not Done. The window title names the state ("Needs your answer — Uptray"), so a window behind others can be found in the taskbar. A pending question brings the decision and its actions into view without taking the keyboard focus: a hidden window comes back behind whatever you are doing and the taskbar entry asks for attention, and the notification says why. The answer Enter would give is the marked button, a retry explains itself with the failure's reason, and a menu prompt such as pacdiff's `[v/m/s/r/o/q]` gets one button per key, named with the tool's own words. Switch to Verbose to use the same live terminal.
 - **KDE task manager progress**: when the current update operation reports a percentage, the run window and the `uptray.desktop` task icon show it live. The overlay clears between operations with unknown progress and when the run ends; it is not an overall topgrade completion estimate. Plasma must have task progress indicators enabled.
 - **Resizable verbose output**: the terminal reports its actual size to update commands; the plain-text fallback keeps long lines horizontally scrollable and handles in-place progress redraws. The step sidebar can be narrowed or collapsed to give output more room.
 - **Background runs** continue when you close the window. Choose **Open current run** in the tray to return to it. The tray shows when a run needs an answer and verifies the available updates after the run ends.
 - **Source-specific updates** are available from the button below the package list or a source’s context menu. Select a source or package to see the action. Pacman and AUR share the system step. The action passes `--only STEP` to Topgrade, which also honors steps in your configured `misc.only` list.
 - **Topgrade integration**: respects your `topgrade.toml` (including `misc.disable`, `misc.only`, and `topgrade.d/` drop-ins), launches in your preferred terminal
-- **Package navigation**: double-click a package in the dialog or click it in the tray menu to open its upstream page
-- **Settings dialog**: edit interval (in minutes), sources including firmware and reboot, quiet hours, terminals, icons, and the autostart toggle without touching TOML; Restore Defaults resets the form
+- **Package navigation**: double-click a package in the updates dialog to open its upstream page. The tray menu keeps the same rows in the same places whatever the check found; while a snooze is on, its Snooze row becomes **Cancel snooze**
+- **Settings dialog**: three pages — **Checking**, **Running**, **Tray & alerts** — hold the interval (in minutes), sources including firmware and reboot, run mode, terminal priority, the tray's left-click action, snooze duration, icon style, notifications, quiet hours, and the autostart toggle, without touching TOML and without scrolling. Each setting explains itself right under its field; **Save** stays disabled while the quiet hours are invalid, and Restore Defaults resets the form
+- **One colour language** for the tray and the windows, taken from the desktop's light or dark theme: blue is work in progress or the update count, green is up to date, amber means a restart is required, red means a check failed, and each glyph meets a 4.5:1 contrast with its disc
 - **Colorblind-safe icon palette** (`tray.icon_style = "colorblind"`) plus a dedicated reboot-required icon
 - **Single instance**: a second tray launch exits instead of duplicating notifications
 - **Plugin architecture**: add custom checkers via entry points
@@ -204,10 +206,14 @@ attempted, including those with zero updates. Checker errors appear under
 
 | Key | Where | Action |
 | --- | --- | --- |
-| Esc | Run window | Close a finished run (never mid-run) |
+| Esc | Run window | Close a finished run; while it runs, hide it to the tray. The terminal and a pending question keep the key for themselves |
 | Ctrl+1 / Ctrl+2 | Run window | Switch to Simple / Verbose view |
 | Ctrl+F | Updates dialog | Focus the package filter |
 | Ctrl+F | Run logs | Find in the log; Enter jumps to the next match |
+
+Tab moves through every control, and the one holding keyboard focus always shows
+a 2px accent ring: buttons, fields, tabs, lists, checkboxes and the run window's
+steps and activity views.
 
 ### Configuration
 
@@ -242,7 +248,7 @@ sound = false           # request the notification server's default sound
 
 # Tray behavior
 [tray]
-click_action = "default"      # "default", "show_updates", "run_topgrade"
+click_action = "show_updates"  # "show_updates" or "run_topgrade" ("default" is an older name for "show_updates")
 snooze_hours = 4
 icon_style = "default"        # "default" or "colorblind"
 ```

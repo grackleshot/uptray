@@ -16,6 +16,7 @@ from uptray.core.logging import setup_logging
 from uptray.core.models import CheckResult, Config, SourceConfig, custom_checker_name
 from uptray.core.notifications import send_message, send_notification
 from uptray.core.quiet_hours import is_quiet_hours
+from uptray.core.text import count
 
 APP_NAME = "Uptray"
 
@@ -81,10 +82,11 @@ def _apply_cli_overrides(
     disabled_sources = set(args.disable_source or [])
     conflicts = enabled_sources & disabled_sources
     if conflicts:
-        parser.error(f"cannot both enable and disable source(s): {', '.join(sorted(conflicts))}")
+        names = ", ".join(sorted(conflicts))
+        parser.error(f"cannot both enable and disable {count(len(conflicts), 'source')}: {names}")
     unknown = sorted((enabled_sources | disabled_sources) - _known_sources(cfg))
     if unknown:
-        parser.error(f"unknown source(s): {', '.join(unknown)}")
+        parser.error(f"{count(len(unknown), 'unknown source')}: {', '.join(unknown)}")
     for source in enabled_sources:
         cfg.sources.setdefault(source, SourceConfig()).enabled = True
     for source in disabled_sources:
@@ -157,7 +159,7 @@ def cmd_check(cfg: Config, verbose: bool = False) -> int:
             print("Notification suppressed during quiet hours.")
         else:
             send_notification(results, sound=cfg.notifications.sound)
-        print(f"{total} update(s) available.")
+        print(f"{count(total, 'update')} available.")
         _print_reboot_required(results)
         return 2 if has_errors else 1
     if not has_package_sources(results):
@@ -209,7 +211,7 @@ def cmd_list(cfg: Config, *, json_output: bool = False) -> int:
             for up in r.updates:
                 branch = f" ({up.branch})" if up.branch else ""
                 print(f"  {up.name}{branch} {up.old_version} -> {up.new_version}")
-    print(f"\nTotal: {total} update(s)")
+    print(f"\nTotal: {count(total, 'update')}")
     _print_reboot_required(results)
     return 2 if has_errors else 0
 

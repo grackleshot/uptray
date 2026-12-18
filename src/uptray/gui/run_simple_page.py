@@ -8,7 +8,7 @@ from PySide6.QtCore import Qt
 from PySide6.QtGui import QTextOption
 from PySide6.QtWidgets import QFrame, QLabel, QPlainTextEdit, QVBoxLayout
 
-from uptray.gui.style import tag_card
+from uptray.gui.style import role_font, tag_card
 
 if TYPE_CHECKING:
     from uptray.gui.run_window import RunWindow
@@ -19,14 +19,16 @@ def build_simple_page(win: RunWindow, tokens: dict[str, str]) -> QFrame:
     page = QFrame()
     tag_card(page)
     layout = QVBoxLayout(page)
-    layout.setContentsMargins(16, 12, 16, 10)
-    layout.setSpacing(4)
+    # The activity view's focus ring is 2px wide and sits in these margins, outside
+    # the text column: the view reaches 2px past it on the left, right and bottom,
+    # and 2px under the heading, and the heading keeps the column's own edges. The
+    # text lands exactly where it did before the ring.
+    layout.setContentsMargins(14, 10, 14, 8)
+    layout.setSpacing(0)
 
     heading = QLabel("Recent activity")
-    heading_font = heading.font()
-    heading_font.setPointSizeF(heading_font.pointSizeF() + 1)
-    heading_font.setBold(True)
-    heading.setFont(heading_font)
+    heading.setFont(role_font(heading.font(), "title", bold=True))
+    heading.setContentsMargins(2, 2, 0, 2)
     layout.addWidget(heading)
 
     win._activity = QPlainTextEdit()
@@ -37,7 +39,12 @@ def build_simple_page(win: RunWindow, tokens: dict[str, str]) -> QFrame:
     win._activity.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
     win._activity.setWordWrapMode(QTextOption.WrapMode.WrapAtWordBoundaryOrAnywhere)
     win._activity.setStyleSheet(
-        f"background: transparent; color: {tokens['text']}; border: none; padding: 0;"
+        # Rules, not bare declarations: a sheet that starts with declarations cannot
+        # also hold the focus rule. The transparent border holds the ring's room; the
+        # document keeps its default margin, which absorbs lines Qt breaks past the width.
+        f"QPlainTextEdit {{ background: transparent; color: {tokens['text']};"
+        " border: 2px solid transparent; padding: 0; }"
+        f"QPlainTextEdit:focus {{ border-color: {tokens['accent']}; }}"
     )
     win._activity.setMinimumHeight(58)
     layout.addWidget(win._activity, 1)

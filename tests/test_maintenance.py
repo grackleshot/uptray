@@ -5,7 +5,10 @@ from __future__ import annotations
 import subprocess
 
 from uptray.core.maintenance import (
+    CACHE_COMMAND,
     CACHE_WARN_BYTES,
+    ORPHANS_COMMAND,
+    PACNEW_COMMAND,
     cache_usage,
     find_orphans,
     find_unmerged_config_files,
@@ -69,6 +72,23 @@ def test_maintenance_summary_combines_findings() -> None:
 
     assert [f.kind for f in findings] == ["orphans", "pacnew", "cache"]
     assert findings[0].detail == ["orphan1"]
+    assert findings[0].summary == "1 orphan package installed"
+    assert findings[1].summary == "1 unmerged .pacnew/.pacsave file"
+    # Each finding names the command that addresses it, for the user to run.
+    assert [finding.command for finding in findings] == [
+        ORPHANS_COMMAND,
+        PACNEW_COMMAND,
+        CACHE_COMMAND,
+    ]
+
+
+def test_maintenance_summary_pluralises_its_summaries() -> None:
+    findings = maintenance_summary(
+        orphans=["a", "b"], config_files=["x.pacnew", "y.pacsave"], cache_bytes=0
+    )
+
+    assert findings[0].summary == "2 orphan packages installed"
+    assert findings[1].summary == "2 unmerged .pacnew/.pacsave files"
 
 
 def test_maintenance_summary_empty_when_healthy() -> None:
