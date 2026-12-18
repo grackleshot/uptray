@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import replace
 from typing import TYPE_CHECKING
 
+from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -26,7 +27,7 @@ from PySide6.QtWidgets import (
 
 from uptray.core import autostart
 from uptray.core.models import Config, SourceConfig
-from uptray.gui.style import apply_theme, colors, set_primary
+from uptray.gui.style import apply_theme, colors, role_font, set_primary
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -51,8 +52,10 @@ _SOURCE_LABELS: Mapping[str, str] = {
 
 def _caption(text: str) -> QLabel:
     """Small muted helper text explaining the setting above it."""
-    muted = colors().get("muted", "#98a1ab")
-    label = QLabel(f'<span style="color:{muted}; font-size: 8.5pt;">{text}</span>')
+    label = QLabel(text)
+    label.setTextFormat(Qt.TextFormat.PlainText)
+    label.setFont(role_font(label.font(), "caption"))
+    label.setStyleSheet(f"color: {colors()['muted']};")
     label.setWordWrap(True)
     return label
 

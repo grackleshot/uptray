@@ -10,7 +10,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, cast
 
 from PySide6.QtCore import QSettings
-from PySide6.QtGui import QColor, QPalette
+from PySide6.QtGui import QColor, QFont, QPalette
 from PySide6.QtWidgets import QApplication, QSplitter, QWidget
 
 if TYPE_CHECKING:
@@ -81,6 +81,31 @@ _DARK: Mapping[str, str] = {
     "warning": "#d9a441",
     "warning_bg": "#2c2517",
 }
+
+
+def type_scale(base: float | None = None) -> dict[str, float]:
+    """Point sizes for the four roles of the type scale, taken from the desktop's font.
+
+    display is the run window's state; title is a dialog title, a section heading
+    or a question; body is everything else; caption is helper text under a field.
+    """
+    if base is None or base <= 0:
+        app = QApplication.instance()
+        size = cast(QApplication, app).font().pointSizeF() if app is not None else 0.0
+        base = size if size > 0 else 9.0
+
+    def step(ratio: float) -> float:
+        return max(7.5, round(base * ratio * 2) / 2)  # half-point steps
+
+    return {"display": step(1.9), "title": step(4 / 3), "body": base, "caption": step(8 / 9)}
+
+
+def role_font(font: QFont, role: str, *, bold: bool = False) -> QFont:
+    """Return a copy of *font* at the size of a type-scale role."""
+    sized = QFont(font)
+    sized.setPointSizeF(type_scale(font.pointSizeF())[role])
+    sized.setBold(bold)
+    return sized
 
 
 def is_dark_theme(app: QApplication | None = None) -> bool:

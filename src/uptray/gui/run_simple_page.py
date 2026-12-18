@@ -8,7 +8,7 @@ from PySide6.QtCore import Qt
 from PySide6.QtGui import QTextOption
 from PySide6.QtWidgets import QFrame, QLabel, QPlainTextEdit, QVBoxLayout
 
-from uptray.gui.style import tag_card
+from uptray.gui.style import role_font, tag_card
 
 if TYPE_CHECKING:
     from uptray.gui.run_window import RunWindow
@@ -23,10 +23,7 @@ def build_simple_page(win: RunWindow, tokens: dict[str, str]) -> QFrame:
     layout.setSpacing(4)
 
     heading = QLabel("Recent activity")
-    heading_font = heading.font()
-    heading_font.setPointSizeF(heading_font.pointSizeF() + 1)
-    heading_font.setBold(True)
-    heading.setFont(heading_font)
+    heading.setFont(role_font(heading.font(), "title", bold=True))
     layout.addWidget(heading)
 
     win._activity = QPlainTextEdit()

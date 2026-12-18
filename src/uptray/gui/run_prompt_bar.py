@@ -15,7 +15,7 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
 )
 
-from uptray.gui.style import set_primary
+from uptray.gui.style import role_font, set_primary
 
 if TYPE_CHECKING:
     from uptray.gui.run_window import RunWindow
@@ -35,10 +35,7 @@ def build_prompt_bar(win: RunWindow, tokens: dict[str, str]) -> QFrame:
     win._prompt_label = QLabel()
     win._prompt_label.setTextFormat(Qt.TextFormat.PlainText)
     win._prompt_label.setWordWrap(True)
-    font = win._prompt_label.font()
-    font.setPointSizeF(font.pointSizeF() + 2)
-    font.setBold(True)
-    win._prompt_label.setFont(font)
+    win._prompt_label.setFont(role_font(win._prompt_label.font(), "title", bold=True))
     layout.addWidget(win._prompt_label)
 
     win._prompt_detail = QLabel()

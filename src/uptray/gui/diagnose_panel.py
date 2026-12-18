@@ -25,7 +25,7 @@ from uptray.core.topgrade_session import (
     available_agents,
     build_agent_command,
 )
-from uptray.gui.style import colors
+from uptray.gui.style import colors, role_font
 from uptray.gui.terminal_widget import TerminalWidget, webengine_available
 
 if TYPE_CHECKING:
@@ -65,6 +65,7 @@ class DiagnosePanel(QFrame):
         picker = QHBoxLayout()
         picker.setSpacing(8)
         diag_title = QLabel("<b>Diagnose the failure</b>")
+        diag_title.setFont(role_font(diag_title.font(), "title"))
         picker.addWidget(diag_title)
         picker.addStretch()
         picker.addWidget(QLabel(f'<span style="color:{tokens["muted"]}">Agent</span>'))

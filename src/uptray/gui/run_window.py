@@ -70,6 +70,7 @@ from uptray.gui.style import (
     apply_theme,
     colors,
     restore_window_state,
+    role_font,
     save_window_state,
     set_danger,
     set_plain,
@@ -398,10 +399,7 @@ class RunWindow(QMainWindow):
         self._state_label = QLabel(self._monitor_status)
         self._state_label.setTextFormat(Qt.TextFormat.PlainText)
         self._state_label.setWordWrap(True)
-        state_font = self._state_label.font()
-        state_font.setPointSizeF(state_font.pointSizeF() + 8)
-        state_font.setBold(True)
-        self._state_label.setFont(state_font)
+        self._state_label.setFont(role_font(self._state_label.font(), "display", bold=True))
         self._subtitle_label = QLabel("Starting Topgrade…")
         self._subtitle_label.setTextFormat(Qt.TextFormat.PlainText)
         self._subtitle_label.setWordWrap(True)
@@ -424,10 +422,7 @@ class RunWindow(QMainWindow):
         self._elapsed_label = QLabel("0:00")
         self._elapsed_label.setAlignment(Qt.AlignmentFlag.AlignRight)
         self._elapsed_label.setAccessibleName("Elapsed time")
-        elapsed_font = self._elapsed_label.font()
-        elapsed_font.setPointSizeF(elapsed_font.pointSizeF() + 3)
-        elapsed_font.setBold(True)
-        self._elapsed_label.setFont(elapsed_font)
+        self._elapsed_label.setFont(role_font(self._elapsed_label.font(), "title", bold=True))
         elapsed.addWidget(self._elapsed_label)
         side.addLayout(elapsed)
         header.addLayout(side)
@@ -443,9 +438,7 @@ class RunWindow(QMainWindow):
         steps_layout.setContentsMargins(9, 10, 9, 8)
         steps_layout.setSpacing(5)
         heading = QLabel("Steps")
-        font = heading.font()
-        font.setBold(True)
-        heading.setFont(font)
+        heading.setFont(role_font(heading.font(), "title", bold=True))
         steps_layout.addWidget(heading)
         self._step_list = QListWidget()
         self._step_list.setAccessibleName("Topgrade steps")

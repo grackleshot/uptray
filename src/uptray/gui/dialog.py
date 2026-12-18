@@ -52,6 +52,7 @@ from uptray.gui.style import (
     apply_theme,
     colors,
     restore_window_state,
+    role_font,
     save_window_state,
     set_primary,
     tag_card,
@@ -98,10 +99,7 @@ def _make_header(title: str, subtitle: str | None = None) -> QWidget:
     layout.setContentsMargins(0, 0, 0, 0)
     layout.setSpacing(2)
     label = QLabel(title)
-    font = label.font()
-    font.setPointSizeF(font.pointSizeF() + 4)
-    font.setBold(True)
-    label.setFont(font)
+    label.setFont(role_font(label.font(), "title", bold=True))
     layout.addWidget(label)
     if subtitle:
         tokens = colors()
@@ -209,9 +207,7 @@ def _status_panel(kind: str | None, title: str, detail: str) -> QWidget:
         layout.addWidget(icon)
         layout.addSpacing(10)
     heading = QLabel(f"<b>{title}</b>")
-    font = heading.font()
-    font.setPointSizeF(font.pointSizeF() + 2)
-    heading.setFont(font)
+    heading.setFont(role_font(heading.font(), "title"))
     heading.setAlignment(Qt.AlignmentFlag.AlignCenter)
     layout.addWidget(heading)
     tokens = colors()
