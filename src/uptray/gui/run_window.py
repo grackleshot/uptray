@@ -6,6 +6,7 @@ import re
 import shutil
 import time
 from collections import deque
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -70,6 +71,7 @@ from uptray.gui.style import (
     restore_window_state,
     save_window_state,
     set_danger,
+    set_plain,
     set_primary,
     tag_card,
 )
@@ -114,6 +116,42 @@ def _informative(line: str) -> str:
 def _is_columnar(line: str) -> bool:
     """Tell whether a line comes in columns, which only a monospace font keeps aligned."""
     return any(_COLUMNS.search(part) for part in line.split("\n"))
+
+
+# A yes/no prompt's bracket, the keys a menu advertises, and the word it gives a key.
+_YES_NO = re.compile(r"\[([^\]/]*)/([^\]]*)\]")
+_MENU_KEYS = re.compile(r"\[((?:\w/)+\w+)\]")
+_DEFAULT = re.compile(r"default\s*=\s*([^)\s]+)")
+
+
+def _default_yes(question: str) -> bool:
+    """Tell whether the capital in a yes/no prompt, the answer Enter gives, is the yes."""
+    match = _YES_NO.search(question)
+    if match is None:
+        return False
+    return "Y" in match.group(1) and "N" not in match.group(2)
+
+
+def _advertised_default(question: str) -> str | None:
+    """The answer a prompt says Enter sends, as pacman's "(default=1)" does."""
+    match = _DEFAULT.search(question)
+    return match.group(1) if match else None
+
+
+def _menu_keys(question: str) -> list[str]:
+    """The keys a menu prompt advertises, as pacdiff's "[v/m/s/r/o/q]" does."""
+    match = _MENU_KEYS.search(question)
+    return match.group(1).split("/") if match else []
+
+
+def _key_label(question: str, key: str) -> str:
+    """Name a key with the word the prompt itself gave it: "(V)iew" names v "View".
+
+    When the prompt gives no word, the key's letter is all that can honestly be said.
+    """
+    match = re.search(rf"\(({re.escape(key)})\)\s*([^,:]+)", question, re.IGNORECASE)
+    return key.upper() + match.group(2).strip() if match else key.upper()
+
 
 _STEP_STATUS: dict[str, tuple[str, str]] = {
     "pending": ("pending", "Waiting"),
@@ -163,6 +201,8 @@ class RunWindow(QMainWindow):
     _prompt_bar: QFrame
     _prompt_label: QLabel
     _prompt_detail: QLabel
+    _prompt_keys_row: QHBoxLayout
+    _prompt_hint: QLabel
     _btn_prompt_yes: QPushButton
     _btn_prompt_no: QPushButton
     _btn_prompt_term: QPushButton
@@ -215,6 +255,7 @@ class RunWindow(QMainWindow):
             [QFontDatabase.systemFont(QFontDatabase.SystemFont.FixedFont).family()]
         )
         self._pty_prompt: PromptRequest | RetryPrompt | None = None
+        self._prompt_key_buttons: list[QPushButton] = []
         self._announced_pty_prompt = False
         self._askpass_requests: deque[AskpassRequest] = deque()
         self._prompt_in_terminal = False
@@ -961,6 +1002,8 @@ class RunWindow(QMainWindow):
         if decision is None:
             self._prompt_bar.hide()
             self._prompt_input.clear()
+            self._render_key_buttons("", [])
+            self._prompt_hint.hide()
             self._refresh_progress()
             self._refresh_subtitle()
         else:
@@ -985,7 +1028,8 @@ class RunWindow(QMainWindow):
             question = f"Retry the {step} step?" if step else "Retry the failed step?"
             failed = self._steps.get(step or "")
             if failed is not None:
-                prompt_detail = failed.reason or failed.latest_line
+                # A reason explains the retry; a progress line such as "61%" does not.
+                prompt_detail = failed.reason or _informative(failed.latest_line)
         elif isinstance(decision, AskpassRequest):
             status = "Waiting for a password"
             question = f"Password required for {step}" if step else "Password required"
@@ -1005,12 +1049,25 @@ class RunWindow(QMainWindow):
         self._prompt_detail.setVisible(bool(prompt_detail))
         self._btn_prompt_yes.setVisible(yesno)
         self._btn_prompt_no.setVisible(yesno)
+        if yesno:
+            # The answer Enter gives is marked as the one to take, not only focused.
+            default_yes = _default_yes(question)
+            set_primary(self._btn_prompt_yes if default_yes else self._btn_prompt_no)
+            set_plain(self._btn_prompt_no if default_yes else self._btn_prompt_yes)
+        keys = _menu_keys(question) if typed else []
+        if keys or self._prompt_key_buttons:
+            self._render_key_buttons(question, keys)
+        default = _advertised_default(question) if typed and not keys else None
+        self._prompt_hint.setText(f"Enter alone sends {default}, the default." if default else "")
+        self._prompt_hint.setVisible(default is not None and not self._prompt_in_terminal)
         self._btn_prompt_term.setVisible(yesno or typed)
         self._btn_retry.setVisible(retry)
         self._btn_skip.setVisible(retry)
         self._btn_retry_more.setVisible(retry)
+        # A key menu takes its keys and nothing else, so there is nothing to type.
+        typing = password or (typed and not keys)
         self._prompt_input.clear()
-        self._prompt_input.setVisible(password or typed)
+        self._prompt_input.setVisible(typing)
         self._prompt_input.setEchoMode(
             QLineEdit.EchoMode.Password if password else QLineEdit.EchoMode.Normal
         )
@@ -1018,9 +1075,30 @@ class RunWindow(QMainWindow):
         self._prompt_input.setPlaceholderText(placeholder)
         self._prompt_input.setAccessibleName(placeholder)
         self._btn_prompt_send.setText("Authenticate" if password else "Send")
-        self._btn_prompt_send.setVisible(password or typed)
+        self._btn_prompt_send.setVisible(typing)
         self._btn_prompt_cancel.setVisible(password)
         self._prompt_bar.setVisible(password or not self._prompt_in_terminal)
+
+    def _render_key_buttons(self, question: str, keys: list[str]) -> None:
+        """Offer a button per key of a menu prompt, such as pacdiff's [v/m/s/r/o/q].
+
+        Each button sends its key, exactly as typing it would.
+        """
+        row = self._prompt_keys_row
+        self._prompt_key_buttons = []
+        while row.count():
+            item = row.takeAt(0)
+            widget = item.widget() if item is not None else None
+            if widget is not None:
+                widget.hide()  # gone at once; the event loop frees it a moment later
+                widget.deleteLater()
+        if self._prompt_in_terminal:
+            return
+        for key in keys:
+            button = QPushButton(_bounded(_key_label(question, key), 28))
+            button.clicked.connect(partial(self._answer_prompt, key))
+            row.addWidget(button)
+            self._prompt_key_buttons.append(button)
 
     def focus_pending_input(self) -> None:
         """Restore keyboard focus to the latest answer or its terminal."""
@@ -1034,7 +1112,7 @@ class RunWindow(QMainWindow):
         elif isinstance(decision, PromptRequest):
             if decision.free_text:
                 self._prompt_input.setFocus()
-            elif "[Y/n]" in decision.question:
+            elif _default_yes(decision.question):
                 # Enter answers with the capitalised default, as it does in a terminal.
                 self._btn_prompt_yes.setFocus()
             else:

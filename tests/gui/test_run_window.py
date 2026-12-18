@@ -582,9 +582,11 @@ def test_typed_prompt_answer_is_sent_to_terminal(qapp, tmp_path) -> None:  # noq
     written: list[str] = []
     window._pty_write = written.append  # type: ignore[method-assign]
 
-    window._on_session_event(PromptRequest(question="Quit: [v/s/r/o/q]", free_text=True))
+    question = "Packages to exclude (eg: 1 2 3, 1-3 or ^4) ==> "
+    window._on_session_event(PromptRequest(question=question, free_text=True))
     assert not window._prompt_input.isHidden()
     assert window._btn_prompt_yes.isHidden()
+    assert not window._prompt_key_buttons  # no keys advertised, so nothing to click
     window._prompt_input.setText("s")
     window._send_prompt_text()
 
@@ -890,7 +892,10 @@ def test_yes_no_prompt_focuses_the_answer_enter_would_give(
     window._on_session_event(PromptRequest(question=question))
 
     expected = window._btn_prompt_yes if default == "yes" else window._btn_prompt_no
+    other = window._btn_prompt_no if default == "yes" else window._btn_prompt_yes
     assert window.focusWidget() is expected
+    assert expected.property("class") == "primary"  # marked as the answer to take
+    assert other.property("class") is None
     window.shutdown()
 
 
@@ -1106,3 +1111,90 @@ def test_window_title_names_how_the_run_ended(qapp, qtbot, tmp_path) -> None:  #
     qtbot.waitUntil(lambda: preview._returncode is not None, timeout=5000)
     assert preview.windowTitle() == "Preview complete — Uptray"
     preview.close()
+
+
+def test_retry_detail_omits_lines_that_are_not_reasons(qapp, qtbot, tmp_path) -> None:  # noqa: ANN001
+    """The retry card used to explain a failure with the step's last output line, "61%"."""
+    from uptray.core.topgrade_session import RetryPrompt, StepEvent
+
+    window = _running_window(qtbot, tmp_path)
+    try:
+        window._on_session_event(StepEvent("Slow", "failed", latest_line="61%"))
+        window._on_session_event(RetryPrompt("Slow"))
+        assert window._prompt_label.text() == "Retry the Slow step?"
+        assert window._prompt_detail.isHidden()
+
+        window._on_session_event(
+            StepEvent(
+                "Slow",
+                "failed",
+                latest_line="61%",
+                reason="Could not reach the remote repository",
+            )
+        )
+        window._render_decision()
+        assert window._prompt_detail.text() == "Could not reach the remote repository"
+    finally:
+        window.shutdown()
+
+
+def test_menu_prompt_offers_a_button_per_key_with_the_tools_own_words(qapp, tmp_path) -> None:  # noqa: ANN001
+    """pacdiff asks with "[v/m/s/r/o/q]"; each key is a button named by the line itself."""
+    from uptray.core.topgrade_session import PromptRequest
+
+    window = RunWindow(
+        Config(run_mode="simple"), command=_fake_command(tmp_path), runs_dir=tmp_path / "runs"
+    )
+    written: list[str] = []
+    window._pty_write = written.append  # type: ignore[method-assign]
+    question = (
+        "(V)iew, (M)erge, (S)kip, (R)emove pacnew, (O)verwrite with pacnew, (Q)uit: "
+        "[v/m/s/r/o/q] "
+    )
+
+    window._on_session_event(PromptRequest(question=question, free_text=True))
+
+    labels = [button.text() for button in window._prompt_key_buttons]
+    assert labels == ["View", "Merge", "Skip", "Remove pacnew", "Overwrite with pacnew", "Quit"]
+    assert window._prompt_hint.isHidden()
+    window._prompt_key_buttons[3].click()
+    assert written == ["r\n"]  # the key, as typing it would send it
+    assert window._prompt_bar.isHidden()
+    assert not window._prompt_key_buttons  # nothing of this menu outlives the question
+    assert window._prompt_input.isHidden()
+    window.close()
+
+
+def test_menu_prompt_without_words_names_its_keys_by_letter(qapp, tmp_path) -> None:  # noqa: ANN001
+    from uptray.core.topgrade_session import PromptRequest
+
+    window = RunWindow(
+        Config(run_mode="simple"), command=_fake_command(tmp_path), runs_dir=tmp_path / "runs"
+    )
+
+    prompt = PromptRequest(question="Which file to use? [v/s/r/o/q] ", free_text=True)
+    window._on_session_event(prompt)
+
+    # Nothing in the line says what the letters mean, so nothing is guessed.
+    assert [button.text() for button in window._prompt_key_buttons] == ["V", "S", "R", "O", "Q"]
+    assert window._prompt_input.isHidden()  # the keys are the whole answer
+    window.close()
+
+
+def test_prompt_that_advertises_a_default_says_what_enter_sends(qapp, tmp_path) -> None:  # noqa: ANN001
+    from uptray.core.topgrade_session import PromptRequest
+
+    window = RunWindow(
+        Config(run_mode="simple"), command=_fake_command(tmp_path), runs_dir=tmp_path / "runs"
+    )
+    window._on_session_event(
+        PromptRequest(
+            question="There are 2 providers for ghc: Enter a number (default=1): ",
+            free_text=True,
+        )
+    )
+
+    assert window._prompt_hint.text() == "Enter alone sends 1, the default."
+    assert not window._prompt_hint.isHidden()
+    assert not window._prompt_key_buttons
+    window.close()

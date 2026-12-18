@@ -382,6 +382,16 @@ def set_primary(button: QWidget) -> None:
         button.style().polish(button)
 
 
+def set_plain(button: QWidget) -> None:
+    """Take the primary or danger mark off *button*."""
+    if button.property("class") is None:
+        return
+    button.setProperty("class", None)
+    if button.style() is not None:
+        button.style().unpolish(button)
+        button.style().polish(button)
+
+
 def set_danger(button: QWidget) -> None:
     """Mark *button* as a destructive action."""
     button.setProperty("class", "danger")
