@@ -4,16 +4,24 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
 from uptray.core.checkers.reboot import RebootRequiredChecker
 
 
-def test_reboot_checker_no_reboot_required(tmp_path: Path, monkeypatch: object) -> None:
-    """No reboot required when /run/reboot-required doesn't exist."""
-    checker = RebootRequiredChecker()
-    # Mock os.path.isdir to return False for /var/lib/pacman/local
-    monkeypatch.setattr("os.path.isdir", lambda x: False)
-    result = checker.check()
-    assert result == []
+def test_reboot_checker_no_reboot_required(monkeypatch: pytest.MonkeyPatch) -> None:
+    """No reboot required when the machine carries no marker and pacman is absent.
+
+    Both have to be forced: the checker reads the real /run/reboot-required, and
+    a CI runner that carries one (Ubuntu images sometimes do) failed this test.
+    """
+
+    def mock_open(path: str, *args: object, **kwargs: object) -> object:
+        raise FileNotFoundError(path)
+
+    monkeypatch.setattr("builtins.open", mock_open)
+    monkeypatch.setattr("shutil.which", lambda name: None)
+    assert RebootRequiredChecker().check() == []
 
 
 def test_reboot_checker_debian_style(tmp_path: Path, monkeypatch: object) -> None:
