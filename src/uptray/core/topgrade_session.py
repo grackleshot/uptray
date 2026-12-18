@@ -94,6 +94,18 @@ _MAX_DANGLING = 4096
 # Prompts that need a typed answer, matched only on a line still awaiting input:
 # pacdiff "...: [v/s/r/o/q]", pacman "Enter a number (default=1):", paru/yay "==>".
 _MENU_RE = re.compile(r"\[(?:\w+/)+\w+\]\s*:?$|Enter a (?:selection|number)\b.*:$|^==>$")
+# Topgrade prints this and then runs on its default settings, so the run goes on
+# without the user's disabled steps, arguments or commands.
+_SETTINGS_ERROR_RE = re.compile(
+    r"^ERROR Failed to deserialize (?P<path>\S+\.toml): (?P<reason>.+)$"
+)
+# Programs that take the terminal over to show a document and hand it back only
+# once the reader closes them. Nothing is printed meanwhile: the update looks
+# hung, and only the process table says why.
+_PAGERS = frozenset({"less", "more", "most", "pg", "w3m", "lv", "bat", "batcat"})
+_PAGER_SCAN_S = 0.5  # between looks while nothing is open
+_PAGER_FAST_SCAN_S = 0.2  # between looks while a viewer is open, so closing shows soon
+_PAGER_CLOSE_POLLS = 3  # empty looks before a viewer counts as closed
 _AGENT_COMMANDS: dict[str, tuple[str, ...]] = {
     "claude": ("claude",),
     "codex": ("codex",),
@@ -109,6 +121,8 @@ class SessionEventKind(Enum):
     RETRY = "retry"
     ASKPASS = "askpass"
     PROMPT = "prompt"
+    PAGER = "pager"
+    SETTINGS = "settings"
     TRANSCRIPT_WARNING = "transcript_warning"
     FINISHED = "finished"
 
@@ -180,6 +194,34 @@ class PromptCleared:
 
 
 @dataclass(frozen=True)
+class PagerOpened:
+    """A command opened a page viewer (less, more, ...) that waits for the reader.
+
+    The run stands still until the viewer is closed. Sent again if another
+    viewer takes over while one is open.
+    """
+
+    program: str
+    kind: SessionEventKind = SessionEventKind.PAGER
+
+
+@dataclass(frozen=True)
+class PagerClosed:
+    """The page viewer is gone and the run moves on."""
+
+    kind: SessionEventKind = SessionEventKind.PAGER
+
+
+@dataclass(frozen=True)
+class SettingsIgnored:
+    """Topgrade could not read a settings file and went on with its defaults."""
+
+    path: str
+    reason: str
+    kind: SessionEventKind = SessionEventKind.SETTINGS
+
+
+@dataclass(frozen=True)
 class TranscriptWarning:
     """The session could not capture, interpret, or save part of the run."""
 
@@ -208,6 +250,9 @@ SessionEvent = (
     | AskpassExpired
     | PromptRequest
     | PromptCleared
+    | PagerOpened
+    | PagerClosed
+    | SettingsIgnored
     | TranscriptWarning
     | SessionFinished
 )
@@ -227,6 +272,7 @@ class _ParserState:
     last_prompt: str | None = None
     prompt_source: str = ""  # dangling text that raised last_prompt
     last_line: str = ""
+    ignored_settings: set[str] = field(default_factory=set)
 
     @property
     def failed_step(self) -> str | None:
@@ -428,6 +474,12 @@ def _parse_line(state: _ParserState, raw_line: str) -> list[SessionEvent]:
     state.last_line = line
 
     events: list[SessionEvent] = []
+    settings = _SETTINGS_ERROR_RE.match(line)
+    if settings is not None and settings.group("path") not in state.ignored_settings:
+        state.ignored_settings.add(settings.group("path"))
+        events.append(
+            SettingsIgnored(path=settings.group("path"), reason=settings.group("reason"))
+        )
     if state.last_prompt is not None:
         # Output resumed after a prompt: it was answered or superseded.
         state.last_prompt = None
@@ -544,6 +596,43 @@ def _parse_result(state: _ParserState, result: re.Match[str], line: str) -> Step
     return StepEvent(name=name, status=status, latest_line=line, reason=reason or None)
 
 
+def pager_among_descendants(root_pid: int, proc: str = "/proc") -> str | None:
+    """Name of the page viewer that a process below *root_pid* is running, if any.
+
+    Follows the children each thread lists under ``proc``, a handful of reads.
+    Reading every process's stat to find one process group costs milliseconds
+    on a desktop, which is too much to repeat for a whole run.
+    """
+    viewer: str | None = None
+    seen = {root_pid}
+    waiting = [root_pid]
+    while waiting:
+        pid = waiting.pop()
+        try:
+            threads = os.listdir(f"{proc}/{pid}/task")
+        except OSError:  # it exited in the meantime
+            continue
+        for tid in threads:
+            try:
+                with open(f"{proc}/{pid}/task/{tid}/children") as handle:
+                    children = [int(child) for child in handle.read().split()]
+            except OSError:  # gone too, or a kernel without this file
+                continue
+            for child in children:
+                if child in seen:
+                    continue
+                seen.add(child)
+                try:
+                    with open(f"{proc}/{child}/comm") as handle:
+                        name = handle.read().strip()
+                except OSError:
+                    continue
+                if name in _PAGERS and viewer is None:
+                    viewer = name
+                waiting.append(child)
+    return viewer
+
+
 class TopgradeSession:
     """Run a command on a PTY, tee output to a log, and emit parsed events.
 
@@ -612,6 +701,10 @@ class TopgradeSession:
         self._askpass_next_id = 1
         self._askpass_replies: dict[int, queue.Queue[str | None]] = {}
         self._size = (24, 80)
+        self._pager: str | None = None  # the viewer the GUI has been told about
+        self._pager_candidate: str | None = None  # seen once; announced if seen again
+        self._pager_misses = 0
+        self._pager_next_look = 0.0
 
     @property
     def log_path(self) -> Path:
@@ -869,6 +962,10 @@ class TopgradeSession:
             self._emit(TranscriptWarning(
                 f"Could not save the run outcome: {exc}", transcript_incomplete=False,
             ))
+        if self._pager is not None:
+            # The run ended first, with the viewer still open or just closed.
+            self._pager = None
+            self._emit(PagerClosed())
         self._emit(SessionFinished(
             returncode=code,
             log_path=self._log_path,
@@ -884,6 +981,7 @@ class TopgradeSession:
         while True:
             if not poller.poll(200):
                 self._emit_parsed(parse_idle, self._parser)
+                self._poll_pager()
                 if self._wait_nonblocking() is not None and not poller.poll(0):
                     break
                 continue
@@ -899,6 +997,44 @@ class TopgradeSession:
             self._emit_text(decoder.decode(data))
         self._emit_text(decoder.decode(b"", final=True))
         self._emit_parsed(finish_topgrade_parse, self._parser)
+
+    def _poll_pager(self) -> None:
+        """Report a page viewer a command opened, and its closing.
+
+        Output is paused whenever this runs. A viewer is announced on its second
+        look, so one that exits at once never is, and counts as closed after
+        three empty looks: the next of several files shown in a row is then the
+        same viewer to the user, without a bar that blinks or a second notice.
+        """
+        if not self._parsing_enabled or self._pid is None:
+            return
+        now = time.monotonic()
+        if now < self._pager_next_look:
+            return
+        seen = pager_among_descendants(self._pid)
+        if seen is None:
+            self._pager_candidate = None
+            if self._pager is None:
+                self._pager_next_look = now + _PAGER_SCAN_S
+                return
+            # Keep looking often until the viewer is declared closed, so the
+            # bar goes away soon after the reader presses q.
+            self._pager_next_look = now + _PAGER_FAST_SCAN_S
+            self._pager_misses += 1
+            if self._pager_misses >= _PAGER_CLOSE_POLLS:
+                self._pager = None
+                self._emit(PagerClosed())
+            return
+        self._pager_next_look = now + _PAGER_FAST_SCAN_S
+        self._pager_misses = 0
+        if self._pager is None:
+            if seen == self._pager_candidate:
+                self._pager = seen
+                self._emit(PagerOpened(program=seen))
+        elif seen != self._pager:
+            self._pager = seen
+            self._emit(PagerOpened(program=seen))
+        self._pager_candidate = seen
 
     def _emit_text(self, text: str) -> None:
         if text:

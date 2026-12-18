@@ -620,6 +620,157 @@ def test_prompt_brings_back_a_hidden_window(qapp, tmp_path, monkeypatch) -> None
     window.shutdown()
 
 
+def test_an_open_page_viewer_gets_a_bar_that_says_how_to_continue(qapp, tmp_path) -> None:  # noqa: ANN001
+    """A viewer prints nothing while it waits, so the window used to look stuck."""
+    from uptray.core.topgrade_session import PagerOpened, StepEvent
+
+    window = RunWindow(
+        Config(run_mode="simple"), command=_fake_command(tmp_path), runs_dir=tmp_path / "runs"
+    )
+    assert window.isHidden()
+    window._apply_step(StepEvent("System update", "running", latest_line="downloading"))
+
+    window._on_session_event(PagerOpened(program="less"))
+
+    assert window.isVisible()
+    assert window._prompt_bar.isVisible()
+    assert window._prompt_label.text() == "A page viewer (less) is open in the terminal"
+    assert window._prompt_detail.text() == (
+        "The update continues once it is closed. Open the terminal to read it, or close it now."
+    )
+    assert window._btn_pager_read.isVisible()
+    assert window._btn_pager_close.isVisible()
+    assert window._btn_prompt_yes.isHidden()
+    assert window._btn_prompt_no.isHidden()
+    assert window._btn_prompt_term.isHidden()
+    assert window._prompt_input.isHidden()
+    assert window._state_label.text() == "Waiting for you"
+    assert window._subtitle_label.text() == "Step · System update"
+    assert window.windowTitle() == "Waiting for you — Uptray"
+    assert window.monitor_status == "Waiting for you · System update"
+    assert "Waiting for you" in window._step_items["System update"].text()
+    assert window._progress.isHidden()  # nothing moves while the reader reads
+    window.shutdown()
+
+
+def test_read_in_terminal_shows_the_document_and_keeps_the_bar(qapp, qtbot, tmp_path) -> None:  # noqa: ANN001
+    from PySide6.QtCore import Qt
+
+    from uptray.core.topgrade_session import PagerOpened
+
+    window = RunWindow(
+        Config(run_mode="simple"), command=_fake_command(tmp_path), runs_dir=tmp_path / "runs"
+    )
+    window._on_session_event(PagerOpened(program="less"))
+
+    qtbot.mouseClick(window._btn_pager_read, Qt.MouseButton.LeftButton)
+
+    assert window._stack.currentIndex() == 1  # the terminal, where the document is
+    assert window._btn_pager_read.isHidden()
+    assert window._btn_pager_close.isVisible()
+    assert window._prompt_detail.text() == (
+        "The update continues once it is closed. Scroll with Enter or Space; press q to close it."
+    )
+    assert window._state_label.text() == "Waiting for you"
+    window.shutdown()
+
+
+def test_close_and_continue_sends_q_once_and_the_bar_waits_for_the_viewer_to_go(
+    qapp, tmp_path, monkeypatch
+) -> None:  # noqa: ANN001
+    from uptray.core.topgrade_session import PagerClosed, PagerOpened, StepEvent
+
+    window = RunWindow(
+        Config(run_mode="simple"), command=_fake_command(tmp_path), runs_dir=tmp_path / "runs"
+    )
+    window._apply_step(StepEvent("System update", "running", latest_line="downloading"))
+    written: list[str] = []
+    monkeypatch.setattr(window, "_pty_write", written.append)
+    window._on_session_event(PagerOpened(program="less"))
+
+    window._btn_pager_close.click()
+    window._btn_pager_close.click()  # a second q would reach the command behind the viewer
+
+    assert written == ["q"]
+    assert not window._btn_pager_close.isEnabled()
+    assert window._prompt_bar.isVisible()  # the session has not said the viewer is gone
+
+    window._on_session_event(PagerClosed())
+
+    assert window._prompt_bar.isHidden()
+    assert window._state_label.text() == "System update"
+    assert window._subtitle_label.text() == "Step 1 · In progress"
+    assert window._progress.isVisible()
+    assert window.windowTitle() == "Updating your computer — Uptray"
+    window.shutdown()
+
+
+def test_a_password_outranks_an_open_page_viewer(qapp, tmp_path) -> None:  # noqa: ANN001
+    from uptray.core.topgrade_session import AskpassExpired, AskpassRequest, PagerOpened
+
+    window = RunWindow(
+        Config(run_mode="simple"), command=_fake_command(tmp_path), runs_dir=tmp_path / "runs"
+    )
+    window._on_session_event(PagerOpened(program="less"))
+    window._on_session_event(AskpassRequest(prompt="[sudo] password for me: ", request_id=1))
+
+    assert window._prompt_label.text() == "Password required"
+    assert window._prompt_input.isVisible()
+    assert window._btn_pager_close.isHidden()
+
+    window._on_session_event(AskpassExpired(request_id=1))
+
+    assert window._prompt_label.text() == "A page viewer (less) is open in the terminal"
+    assert window._btn_pager_close.isVisible()
+    window.shutdown()
+
+
+def test_a_page_viewer_brings_back_a_hidden_window_and_says_so_once(
+    qapp, tmp_path, sent_messages  # noqa: ANN001
+) -> None:
+    from uptray.core.topgrade_session import PagerClosed, PagerOpened
+
+    window = RunWindow(
+        Config(run_mode="simple"), command=_fake_command(tmp_path), runs_dir=tmp_path / "runs"
+    )
+    assert window.isHidden()
+
+    window._on_session_event(PagerOpened(program="less"))
+    window._on_session_event(PagerOpened(program="more"))  # another viewer, the same wait
+
+    assert window.isVisible()
+    assert [summary for summary, _ in sent_messages] == ["Topgrade is waiting for you"]
+    assert sent_messages[0][1] == (
+        "A page viewer (less) is open in the terminal. The update continues once it is closed."
+    )
+
+    window._on_session_event(PagerClosed())
+    window._on_session_event(PagerOpened(program="less"))  # a new document to read
+
+    assert [summary for summary, _ in sent_messages] == ["Topgrade is waiting for you"] * 2
+    window.shutdown()
+
+
+def test_a_settings_file_topgrade_could_not_read_is_warned_about(qapp, tmp_path) -> None:  # noqa: ANN001
+    """Topgrade only prints this and then runs on defaults; the window keeps it in view."""
+    from uptray.core.topgrade_session import SettingsIgnored
+
+    window = RunWindow(
+        Config(run_mode="simple"), command=_fake_command(tmp_path), runs_dir=tmp_path / "runs"
+    )
+    window._on_session_event(SettingsIgnored(
+        path="/home/me/.config/topgrade.toml", reason="TOML parse error at line 16, column 1"
+    ))
+
+    assert not window._warning_label.isHidden()
+    assert "Topgrade could not read its settings file" in window._warning_label.text()
+    assert "running with its default settings" in window._warning_label.text()
+    assert "Fix the file, then try again." in window._warning_label.text()
+    assert "/home/me/.config/topgrade.toml" in window._warning_label.toolTip()
+    assert "line 16" in window._warning_label.toolTip()
+    window.shutdown()
+
+
 def test_window_closed_before_start_never_launches(qapp, qtbot, tmp_path) -> None:  # noqa: ANN001
     window = RunWindow(
         Config(run_mode="simple"), command=_fake_command(tmp_path), runs_dir=tmp_path / "runs"

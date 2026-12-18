@@ -51,10 +51,13 @@ from uptray.core.topgrade_session import (
     AskpassExpired,
     AskpassRequest,
     OutputChunk,
+    PagerClosed,
+    PagerOpened,
     PromptCleared,
     PromptRequest,
     RetryPrompt,
     SessionFinished,
+    SettingsIgnored,
     StepEvent,
     TopgradeSession,
     TranscriptWarning,
@@ -215,6 +218,8 @@ class RunWindow(QMainWindow):
     _btn_retry: QPushButton
     _btn_skip: QPushButton
     _btn_retry_more: QPushButton
+    _btn_pager_read: QPushButton
+    _btn_pager_close: QPushButton
 
     def __init__(
         self,
@@ -260,6 +265,14 @@ class RunWindow(QMainWindow):
         self._pty_prompt: PromptRequest | RetryPrompt | None = None
         self._prompt_key_buttons: list[QPushButton] = []
         self._announced_pty_prompt = False
+        # A page viewer a command opened (less, ...): the run waits for the reader.
+        self._pager: str | None = None
+        self._pager_announced = False
+        self._pager_close_sent_at: float | None = None
+        # Wakes the close button again if the viewer did not go; owned by the window.
+        self._pager_close_timer = QTimer(self)
+        self._pager_close_timer.setSingleShot(True)
+        self._pager_close_timer.timeout.connect(self._render_decision)
         self._askpass_requests: deque[AskpassRequest] = deque()
         self._prompt_in_terminal = False
         self._run_warnings: list[str] = []
@@ -534,6 +547,11 @@ class RunWindow(QMainWindow):
     def _decision(self) -> AskpassRequest | PromptRequest | RetryPrompt | None:
         return self._askpass_requests[0] if self._askpass_requests else self._pty_prompt
 
+    @property
+    def _blocked(self) -> bool:
+        """A question, a password or an open page viewer has the run waiting on the user."""
+        return self._decision is not None or self._pager is not None
+
     def _show_steps(self, visible: bool) -> None:
         self._steps_requested = visible
         self._refresh_step_list_visibility()
@@ -573,6 +591,8 @@ class RunWindow(QMainWindow):
             self.focus_pending_input()
         else:
             self._term.focus_terminal()
+        if self._pager is not None:
+            self._render_decision()  # the bar offers the terminal only while it is hidden
 
     def _start(self) -> None:
         if not self.is_active:
@@ -658,6 +678,8 @@ class RunWindow(QMainWindow):
         self._percent_run = 0
         self._percent_value = None
         self._diagnosable = False
+        self._pager = None
+        self._pager_announced = False
         self._refresh_diagnose_visibility()
         self._steps.clear()
         self._step_order.clear()
@@ -734,7 +756,7 @@ class RunWindow(QMainWindow):
         return " · ".join(parts)
 
     def _refresh_subtitle(self) -> None:
-        if not self.is_active or self._cancelling or self._decision is not None:
+        if not self.is_active or self._cancelling or self._blocked:
             return
         run_title = "Previewing changes" if self._is_dry_run else "Updating your computer"
         title = f"{run_title}…" if not self._is_dry_run else run_title
@@ -796,7 +818,7 @@ class RunWindow(QMainWindow):
         """Show current-operation percentages and pause progress while blocked."""
         if not self.is_active:
             return
-        if self._decision is not None or self._cancelling:
+        if self._blocked or self._cancelling:
             self._progress.hide()
             self._task_progress.update(None)
             return
@@ -826,6 +848,15 @@ class RunWindow(QMainWindow):
         elif isinstance(event, PromptCleared):
             if isinstance(self._pty_prompt, PromptRequest):
                 self._clear_pty_prompt()
+        elif isinstance(event, PagerOpened):
+            self._handle_pager(event)
+        elif isinstance(event, PagerClosed):
+            self._close_pager_view()
+        elif isinstance(event, SettingsIgnored):
+            self._show_run_warning(
+                f"Topgrade could not read its settings file {event.path} ({event.reason}) "
+                "and is running with its default settings. Fix the file, then try again."
+            )
         elif isinstance(event, TranscriptWarning):
             self._transcript_incomplete |= event.transcript_incomplete
             self._show_run_warning(event.message)
@@ -939,6 +970,8 @@ class RunWindow(QMainWindow):
             icon_kind, word = "warning", "Needs your answer"
         elif isinstance(decision, AskpassRequest) and self._current_step == name:
             icon_kind, word = "warning", "Needs a password"
+        elif self._pager is not None and decision is None and self._current_step == name:
+            icon_kind, word = "warning", "Waiting for you"
         item = self._step_items.get(name)
         if item is None:
             item = QListWidgetItem()
@@ -988,9 +1021,17 @@ class RunWindow(QMainWindow):
         self._render_decision()
         if isinstance(self._decision, AskpassRequest):
             self._notify_if_unseen("Topgrade needs a password", self._prompt_label.text())
-        elif not self._announced_pty_prompt:
-            self._announced_pty_prompt = True
-            self._notify_if_unseen("Topgrade needs your answer", self._prompt_label.text())
+        elif self._decision is not None:
+            if not self._announced_pty_prompt:
+                self._announced_pty_prompt = True
+                self._notify_if_unseen("Topgrade needs your answer", self._prompt_label.text())
+        elif not self._pager_announced:
+            self._pager_announced = True
+            # A notice stands alone: it says what is open, not only how the bar continues.
+            self._notify_if_unseen(
+                "Topgrade is waiting for you",
+                f"{self._prompt_label.text()}. The update continues once it is closed.",
+            )
         # No focus grab. The notification and the taskbar's attention mark say
         # that the window is waiting; the user comes to it when they are ready.
         if self.isHidden() or self.isMinimized():
@@ -1005,16 +1046,17 @@ class RunWindow(QMainWindow):
 
     def _render_decision(self) -> None:
         decision = self._decision
-        if decision is None:
+        if decision is not None:
+            self._render_prompt_controls(decision)
+        elif self._pager is not None:
+            self._render_pager_controls()
+        else:
             self._prompt_bar.hide()
             self._prompt_input.clear()
             self._render_key_buttons("", [])
             self._prompt_hint.hide()
-            self._refresh_progress()
             self._refresh_subtitle()
-        else:
-            self._render_prompt_controls(decision)
-            self._refresh_progress()
+        self._refresh_progress()
         for name in self._step_order:
             self._update_step_item(name)
 
@@ -1070,6 +1112,8 @@ class RunWindow(QMainWindow):
         self._btn_retry.setVisible(retry)
         self._btn_skip.setVisible(retry)
         self._btn_retry_more.setVisible(retry)
+        self._btn_pager_read.hide()
+        self._btn_pager_close.hide()
         # A key menu takes its keys and nothing else, so there is nothing to type.
         typing = password or (typed and not keys)
         self._prompt_input.clear()
@@ -1084,6 +1128,81 @@ class RunWindow(QMainWindow):
         self._btn_prompt_send.setVisible(typing)
         self._btn_prompt_cancel.setVisible(password)
         self._prompt_bar.setVisible(password or not self._prompt_in_terminal)
+
+    def _render_pager_controls(self) -> None:
+        """Say what is open, how to move in it, and how to get the update going again."""
+        program = self._pager
+        if program is None:
+            return
+        step = self._current_step
+        status = "Waiting for you"
+        detail = f"Step · {_bounded(step, 100)}" if step else ""
+        tray_status = f"{status} · {step}" if step else status
+        self._set_state("warning", status, detail, status=tray_status)
+
+        simple = self._stack.currentIndex() == 0
+        reading = "Scroll with Enter or Space; press q to close it."
+        if simple:  # the terminal, and with it the document, is not on screen
+            reading = "Open the terminal to read it, or close it now."
+        question = f"A page viewer ({program}) is open in the terminal"
+        self._prompt_label.setText(question)
+        self._prompt_label.setToolTip("")
+        text = f"The update continues once it is closed. {reading}"
+        self._prompt_detail.setText(text)
+        self._prompt_detail.setToolTip(text)
+        self._prompt_detail.show()
+        for button in (
+            self._btn_prompt_yes,
+            self._btn_prompt_no,
+            self._btn_prompt_term,
+            self._btn_retry,
+            self._btn_skip,
+            self._btn_retry_more,
+            self._btn_prompt_send,
+            self._btn_prompt_cancel,
+        ):
+            button.hide()
+        self._prompt_input.clear()
+        self._prompt_input.hide()
+        self._render_key_buttons("", [])
+        self._prompt_hint.hide()
+        self._btn_pager_read.setVisible(simple)
+        self._btn_pager_close.setEnabled(True)
+        self._btn_pager_close.show()
+        self._prompt_bar.show()
+
+    def _handle_pager(self, event: PagerOpened) -> None:
+        if not self.is_active or self._cancelling or self._pager == event.program:
+            return
+        self._pager = event.program
+        self._pager_close_sent_at = None
+        self._pager_close_timer.stop()
+        if self._decision is None:
+            self._show_new_decision()
+
+    def _close_pager_view(self) -> None:
+        self._pager = None
+        self._pager_announced = False
+        self._pager_close_sent_at = None
+        self._pager_close_timer.stop()
+        if self._decision is None:
+            self._render_decision()
+
+    def _read_pager_in_terminal(self) -> None:
+        self._set_mode("verbose")
+
+    def _close_pager(self) -> None:
+        """Close the viewer from here, as pressing q in the terminal does."""
+        sent = self._pager_close_sent_at
+        if sent is not None and time.monotonic() - sent < 2.0:
+            return
+        self._pager_close_sent_at = time.monotonic()
+        # One q only: a second would reach the command behind the viewer. The
+        # bar goes away when the session reports the viewer closed; if it did
+        # not, the button wakes up by itself.
+        self._btn_pager_close.setEnabled(False)
+        self._pty_write("q")
+        self._pager_close_timer.start(2000)
 
     def _render_key_buttons(self, question: str, keys: list[str]) -> None:
         """Offer a button per key of a menu prompt, such as pacdiff's [v/m/s/r/o/q].
@@ -1123,6 +1242,8 @@ class RunWindow(QMainWindow):
                 self._btn_prompt_yes.setFocus()
             else:
                 self._btn_prompt_no.setFocus()
+        elif self._pager is not None and self._stack.currentIndex() == 1:
+            self._term.focus_terminal()  # the viewer takes Enter, Space and q from there
 
     def _notify_if_unseen(self, summary: str, body: str) -> None:
         if not self._cfg.notifications.enabled:
@@ -1148,7 +1269,7 @@ class RunWindow(QMainWindow):
         self._show_next_decision()
 
     def _show_next_decision(self) -> None:
-        if self._decision is not None:
+        if self._blocked:
             self._show_new_decision()
         else:
             self._render_decision()
@@ -1174,7 +1295,11 @@ class RunWindow(QMainWindow):
     def _clear_pty_prompt(self) -> None:
         self._pty_prompt = None
         self._prompt_in_terminal = False
-        if not self._askpass_requests:
+        if self._askpass_requests:
+            return
+        if self._pager is not None:
+            self._show_new_decision()  # the viewer was waiting behind the question
+        else:
             self._render_decision()
 
     def _terminal_input(self, data: str) -> None:
@@ -1221,6 +1346,7 @@ class RunWindow(QMainWindow):
         if self._session.running and self.confirm_stop() and self.is_active:
             self._cancelling = True
             self._pty_prompt = None
+            self._pager = None
             self._askpass_requests.clear()
             self._prompt_in_terminal = False
             self._render_decision()
@@ -1254,6 +1380,7 @@ class RunWindow(QMainWindow):
         self._log_path = event.log_path
         self._failed_step = event.failed_step
         self._pty_prompt = None
+        self._pager = None
         self._askpass_requests.clear()
         self._prompt_in_terminal = False
         self._prompt_bar.hide()
