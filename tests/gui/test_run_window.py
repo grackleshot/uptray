@@ -814,6 +814,60 @@ def test_simple_monitor_keeps_wrapped_activity_and_prompt_available(
     window.shutdown()
 
 
+def test_the_activity_ring_takes_its_room_from_the_margin_not_the_text(
+    qapp, qtbot, tmp_path
+) -> None:
+    """The focus ring cost the activity text 4px of width. It is drawn in the
+    page's margin now: the text column is the page between its 16px margins, as
+    wide as it was before the ring, and it still lines up under the heading."""
+    from PySide6.QtCore import QPoint
+    from PySide6.QtGui import QTextBlock, QTextDocument
+    from PySide6.QtWidgets import QLabel, QPlainTextEdit
+
+    from uptray.core.topgrade_session import StepEvent
+
+    window = _running_window(qtbot, tmp_path)
+    window.resize(1000, 700)
+    qapp.processEvents()
+    long_line = " ".join(f"package-name-{number:02d}" for number in range(40))
+    window._on_session_event(StepEvent("Slow", "running", latest_line=long_line))
+    qapp.processEvents()
+
+    activity = window._activity
+    page = activity.parentWidget()
+    margin = round(activity.document().documentMargin())
+    block = activity.document().find("package-name-00").block()
+    # The same line in a plain document as wide as the page between its margins.
+    reference = QTextDocument()
+    reference.setDefaultFont(activity.font())
+    option = reference.defaultTextOption()
+    option.setWrapMode(activity.wordWrapMode())
+    reference.setDefaultTextOption(option)
+    reference.setPlainText(block.text())
+    reference.setTextWidth(page.contentsRect().width() - 32 - 2 * margin)
+    reference.documentLayout().documentSize()  # a plain document lays out on demand
+
+    def lines(laid_out: QTextBlock) -> list[tuple[int, float]]:
+        layout = laid_out.layout()
+        return [
+            (layout.lineAt(i).textStart(), layout.lineAt(i).naturalTextWidth())
+            for i in range(layout.lineCount())
+        ]
+
+    def text_left(view: QPlainTextEdit) -> int:
+        viewport = view.viewport().mapTo(page, QPoint(0, 0)).x()
+        return viewport + margin
+
+    heading = page.findChild(QLabel)
+    assert heading is not None
+    wrapped = lines(block)
+    assert len(wrapped) > 3
+    assert wrapped == lines(reference.firstBlock())
+    assert activity.viewport().width() - 2 * margin == reference.textWidth()
+    assert text_left(activity) - (heading.x() + heading.contentsMargins().left()) == margin
+    window.shutdown()
+
+
 def test_activity_reads_oldest_first_and_follows_the_newest_line(qapp, qtbot, tmp_path) -> None:  # noqa: ANN001
     """The feed read newest first while the Verbose terminal reads oldest first."""
     from uptray.core.topgrade_session import StepEvent

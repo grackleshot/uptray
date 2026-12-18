@@ -19,11 +19,16 @@ def build_simple_page(win: RunWindow, tokens: dict[str, str]) -> QFrame:
     page = QFrame()
     tag_card(page)
     layout = QVBoxLayout(page)
-    layout.setContentsMargins(16, 12, 16, 10)
-    layout.setSpacing(4)
+    # The activity view's focus ring is 2px wide and sits in these margins, outside
+    # the text column: the view reaches 2px past it on the left, right and bottom,
+    # and 2px under the heading, and the heading keeps the column's own edges. The
+    # text lands exactly where it did before the ring.
+    layout.setContentsMargins(14, 10, 14, 8)
+    layout.setSpacing(0)
 
     heading = QLabel("Recent activity")
     heading.setFont(role_font(heading.font(), "title", bold=True))
+    heading.setContentsMargins(2, 2, 0, 2)
     layout.addWidget(heading)
 
     win._activity = QPlainTextEdit()
