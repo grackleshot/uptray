@@ -17,6 +17,9 @@ if TYPE_CHECKING:
 
 pytest.importorskip("PySide6")
 
+from PySide6.QtGui import QColor, QPalette  # noqa: E402
+
+from uptray.gui.style import is_dark_theme  # noqa: E402
 from uptray.gui.tray import APP_NAME, CheckThread, Tray  # noqa: E402
 
 
@@ -885,6 +888,31 @@ def _two_updates() -> list[CheckResult]:
 
 def _shown(tray: Tray) -> int:
     return tray.icon().cacheKey()
+
+
+def test_tray_icon_follows_a_light_or_dark_switch(
+    tray: Tray,
+    qapp,  # noqa: ANN001
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The icon is painted in the theme's tokens, so a theme change repaints it."""
+    monkeypatch.setattr("uptray.gui.tray.send_notification", lambda *_a, **_kw: None)
+    monkeypatch.setattr("uptray.gui.tray.maintenance_summary", lambda: [])
+    tray._on_check_done(_two_updates())
+    original = qapp.palette()
+    other = QPalette(original)
+    other.setColor(
+        QPalette.ColorRole.Window, QColor("#eff0f1") if is_dark_theme() else QColor("#31363b")
+    )
+    try:
+        qapp.setPalette(other)
+        after = tray.icon().pixmap(64, 64).toImage()
+        expected = tray._icon_cache.updates(2).pixmap(64, 64).toImage()
+    finally:
+        qapp.setPalette(original)
+
+    assert after == expected
+    assert after != tray._icon_cache.updates(2).pixmap(64, 64).toImage()  # restored theme
 
 
 def test_icon_keeps_its_count_while_a_check_runs(

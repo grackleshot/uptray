@@ -11,13 +11,13 @@ from datetime import date, datetime, timedelta
 from functools import partial
 from pathlib import Path
 from threading import Event, Thread
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 if TYPE_CHECKING:
     from collections.abc import Callable
 
 from PySide6.QtCore import QFileSystemWatcher, QSocketNotifier, QThread, QTimer, Signal, Slot
-from PySide6.QtGui import QAction, QIcon
+from PySide6.QtGui import QAction, QIcon, QPalette
 from PySide6.QtWidgets import QApplication, QDialog, QMenu, QMessageBox, QSystemTrayIcon
 
 from uptray.core.arch_news import NewsItem, fetch_news, new_items, newest_marker
@@ -213,9 +213,20 @@ class Tray(QSystemTrayIcon):
             self._update_status_action()
             self._update_tooltip()
         self.setIcon(self._icon_cache.idle())
+        # The icon is painted in the theme's colours, so it follows a light/dark switch.
+        app = QApplication.instance()
+        if app is not None:
+            cast(QApplication, app).paletteChanged.connect(self._on_palette_changed)
 
         # Initial check after 3 seconds
         QTimer.singleShot(3000, self._start_check)
+
+    @Slot(QPalette)
+    def _on_palette_changed(self, _palette: QPalette) -> None:
+        """Redraw the tray icon with the new theme's tokens."""
+        self._refresh_icon(
+            self._package_total(), is_reboot_pending(self._updates_by_source()), self._results
+        )
 
     # ------------------------------------------------------------------
     # Menu construction

@@ -1,11 +1,16 @@
 """Programmatic icon generation for the system tray and dialogs.
 
-Every status is encoded by shape as well as color (numeral / clock / check /
-cross / dash / ring / restart arrows) so tray and step states stay readable
-without relying on hue alone.
+Tray and window icons share the theme's colour tokens, so one colour means the
+same thing everywhere (accent = in progress or waiting to be run, success =
+done, warning = attention, danger = failed, muted = nothing to report). Every
+status is also encoded by shape (numeral / clock / check / cross / dash / ring /
+restart arrows), so it stays readable without relying on hue alone, and each
+glyph takes white or near-black ink, whichever stands out more on its disc.
 """
 
 from __future__ import annotations
+
+import math
 
 from PySide6.QtCore import QPointF, QRectF, Qt
 from PySide6.QtGui import (
@@ -20,7 +25,7 @@ from PySide6.QtGui import (
     QPolygonF,
 )
 
-from uptray.gui.style import colors
+from uptray.gui.style import colors, is_dark_theme
 
 _SIZE = 64
 
@@ -30,36 +35,37 @@ ICON_MD = 24
 ICON_LG = 32
 ICON_XL = 48
 
-# Okabe-Ito colorblind-safe palette alongside the default colors.
-_PALETTES: dict[str, dict[str, str]] = {
-    "default": {
-        "idle": "#78909c",
-        "checking": "#ffa726",
-        "uptodate": "#66bb6a",
-        "updates": "#42a5f5",
-        "badge": "#e53935",
-        "reboot": "#7e57c2",
-        "error": "#e53935",
-    },
-    "colorblind": {
-        "idle": "#999999",
-        "checking": "#e69f00",
-        "uptodate": "#009e73",
-        "updates": "#0072b2",
-        "badge": "#e69f00",
-        "reboot": "#cc79a7",
-        "error": "#d55e00",
-    },
+# Tray state -> theme token.
+_TRAY_TOKENS: dict[str, str] = {
+    "idle": "muted",
+    "checking": "accent",
+    "uptodate": "success",
+    "updates": "accent",
+    "reboot": "warning",
+    "error": "danger",
 }
 
-# Tray state -> (palette token, glyph).
-_TRAY_KINDS: dict[str, tuple[str, str]] = {
-    "idle": ("idle", "blank"),
-    "checking": ("checking", "clock"),
-    "uptodate": ("uptodate", "check"),
-    "updates": ("updates", "arrow"),
-    "reboot": ("reboot", "reboot"),
-    "error": ("error", "cross"),
+# Okabe-Ito hues for the colorblind-safe style. They keep the states apart where
+# the theme's green and red would not, on a light or a dark panel alike.
+_COLORBLIND: dict[str, str] = {
+    "idle": "#999999",
+    "checking": "#e69f00",
+    "uptodate": "#009e73",
+    "updates": "#0072b2",
+    "reboot": "#cc79a7",
+    "error": "#d55e00",
+}
+
+_STYLES = ("default", "colorblind")
+
+# Tray state -> glyph.
+_TRAY_GLYPHS: dict[str, str] = {
+    "idle": "blank",
+    "checking": "clock",
+    "uptodate": "check",
+    "updates": "arrow",
+    "reboot": "reboot",
+    "error": "cross",
 }
 
 # In-window status kinds -> (theme token, glyph).
@@ -72,14 +78,40 @@ _STATUS_KINDS: dict[str, tuple[str, str]] = {
     "warning": ("warning", "triangle"),
 }
 
+# Near-black ink for glyphs on light discs; darker discs take white.
+_INK = QColor("#0b0d10")
+
+
+def _luminance(color: QColor) -> float:
+    """Relative luminance of a colour, as WCAG defines it."""
+    def linear(channel: float) -> float:
+        if channel <= 0.04045:
+            return channel / 12.92
+        return math.pow((channel + 0.055) / 1.055, 2.4)
+
+    red, green, blue = linear(color.redF()), linear(color.greenF()), linear(color.blueF())
+    return 0.2126 * red + 0.7152 * green + 0.0722 * blue
+
+
+def contrast(first: QColor, second: QColor) -> float:
+    """Return the WCAG contrast ratio between two colours."""
+    low, high = sorted((_luminance(first), _luminance(second)))
+    return (high + 0.05) / (low + 0.05)
+
+
+def _ink_for(disc: QColor) -> QColor:
+    """White or near-black, whichever stands out more against the disc colour."""
+    white = QColor("#ffffff")
+    return white if contrast(white, disc) >= contrast(_INK, disc) else _INK
+
 
 class IconCache:
     """Cache for generated tray icons to avoid repeated pixmap creation."""
 
     def __init__(self, style: str = "default") -> None:
         """Create an icon cache using the named palette style."""
-        self._style = style if style in _PALETTES else "default"
-        self._colors = _PALETTES[self._style]
+        self._style = style if style in _STYLES else "default"
+        self._dark = is_dark_theme()
         self._cache: dict[str, QIcon] = {}
         self._updates: dict[str, QIcon] = {}
 
@@ -114,16 +146,29 @@ class IconCache:
 
     def updates(self, count: int) -> QIcon:
         """Return an updates-available icon: the count itself is the marking."""
+        self._follow_theme()
         key = str(count) if count < 100 else "99+"
         if key not in self._updates:
-            color, _glyph = _TRAY_KINDS["updates"]
-            self._updates[key] = _make_icon(self._colors[color], numeral=key)
+            self._updates[key] = _make_icon(self._color("updates"), numeral=key)
         return self._updates[key]
 
+    def _follow_theme(self) -> None:
+        """Forget cached icons when the desktop switched between light and dark."""
+        dark = is_dark_theme()
+        if dark != self._dark:
+            self._dark = dark
+            self._cache.clear()
+            self._updates.clear()
+
+    def _color(self, kind: str) -> str:
+        if self._style == "colorblind":
+            return _COLORBLIND[kind]
+        return colors()[_TRAY_TOKENS[kind]]
+
     def _tray_icon(self, kind: str) -> QIcon:
+        self._follow_theme()
         if kind not in self._cache:
-            color, glyph = _TRAY_KINDS[kind]
-            self._cache[kind] = _make_icon(self._colors[color], glyph=glyph)
+            self._cache[kind] = _make_icon(self._color(kind), _TRAY_GLYPHS[kind])
         return self._cache[kind]
 
 
@@ -135,22 +180,22 @@ def status_pixmap(kind: str, size: int = ICON_SM) -> QPixmap:
 
 
 _SPINNER_FRAMES = 8
-_spinner_cache: dict[int, list[QPixmap]] = {}
+_spinner_cache: dict[tuple[int, str], list[QPixmap]] = {}
 
 
 def spinner_pixmaps(size: int = ICON_MD) -> list[QPixmap]:
     """Return rotation frames for a gentle activity spinner (accent color)."""
-    cached = _spinner_cache.get(size)
+    accent = colors()["accent"]
+    cached = _spinner_cache.get((size, accent))
     if cached is not None:
         return cached
-    tokens = colors()
     frames: list[QPixmap] = []
     for frame in range(_SPINNER_FRAMES):
         pix = QPixmap(size, size)
         pix.fill(QColor(0, 0, 0, 0))
         p = QPainter(pix)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
-        pen = QPen(QColor(tokens["accent"]), max(2.0, size / 12))
+        pen = QPen(QColor(accent), max(2.0, size / 12))
         pen.setCapStyle(Qt.PenCapStyle.RoundCap)
         p.setPen(pen)
         inset = size * 0.12
@@ -159,7 +204,7 @@ def spinner_pixmaps(size: int = ICON_MD) -> list[QPixmap]:
         p.drawArc(rect, start, 270 * 16)
         p.end()
         frames.append(pix)
-    _spinner_cache[size] = frames
+    _spinner_cache[(size, accent)] = frames
     return frames
 
 
@@ -175,13 +220,15 @@ def _make_icon(color: str, glyph: str = "blank", *, numeral: str = "") -> QIcon:
     down from one master, which keeps edges and numerals crisp at the 22 px
     tray.
     """
+    disc = QColor(color)
+    ink = _ink_for(disc)
     icon = QIcon()
     for size in _ICON_SIZES:
-        icon.addPixmap(_draw_icon(color, glyph, numeral, size))
+        icon.addPixmap(_draw_icon(disc, ink, glyph, numeral, size))
     return icon
 
 
-def _draw_icon(color: str, glyph: str, numeral: str, size: int) -> QPixmap:
+def _draw_icon(disc: QColor, ink: QColor, glyph: str, numeral: str, size: int) -> QPixmap:
     pix = QPixmap(size, size)
     pix.fill(QColor(0, 0, 0, 0))
     p = QPainter(pix)
@@ -190,30 +237,30 @@ def _draw_icon(color: str, glyph: str, numeral: str, size: int) -> QPixmap:
     p.scale(size / _SIZE, size / _SIZE)
 
     # Main circle
-    p.setBrush(QColor(color))
+    p.setBrush(disc)
     p.setPen(Qt.PenStyle.NoPen)
     p.drawEllipse(2, 2, _SIZE - 4, _SIZE - 4)
 
-    p.setBrush(QColor("#ffffff"))
+    p.setBrush(ink)
     cx, cy = _SIZE / 2, _SIZE / 2
     if numeral:
         p.resetTransform()  # the numeral is sized in device pixels, so it stays sharp
-        _draw_numeral(p, numeral, size)
+        _draw_numeral(p, numeral, size, ink)
     elif glyph == "reboot":
         # Circular-arrows style reboot hint drawn from arc segments.
-        _draw_reboot_glyph(p, cx, cy)
+        _draw_reboot_glyph(p, cx, cy, ink)
     elif glyph == "check":
-        _draw_check_glyph(p, cx, cy)
+        _draw_check_glyph(p, cx, cy, ink)
     elif glyph == "cross":
-        _draw_cross_glyph(p, cx, cy)
+        _draw_cross_glyph(p, cx, cy, ink)
     elif glyph == "clock":
-        _draw_clock_glyph(p, cx, cy)
+        _draw_clock_glyph(p, cx, cy, ink)
     elif glyph == "ring":
-        _draw_ring_glyph(p, cx, cy)
+        _draw_ring_glyph(p, cx, cy, ink)
     elif glyph == "dash":
-        _draw_dash_glyph(p, cx, cy)
+        _draw_dash_glyph(p, cx, cy, ink)
     elif glyph == "triangle":
-        _draw_triangle_glyph(p, cx, cy, QColor(color))
+        _draw_triangle_glyph(p, cx, cy, disc, ink)
     elif glyph == "arrow":
         arrow = QPolygonF(
             [
@@ -233,7 +280,7 @@ def _draw_icon(color: str, glyph: str, numeral: str, size: int) -> QPixmap:
     return pix
 
 
-def _draw_numeral(p: QPainter, numeral: str, size: int) -> None:
+def _draw_numeral(p: QPainter, numeral: str, size: int, ink: QColor) -> None:
     """Draw the update count as the icon's main element, fitted inside the disc."""
     available = size - 7  # the disc is 4 px narrower than the icon on the 64 px master
 
@@ -259,20 +306,20 @@ def _draw_numeral(p: QPainter, numeral: str, size: int) -> None:
         font.setWeight(QFont.Weight.Bold)
         font.setPixelSize(7)
     p.setFont(font)
-    p.setPen(QColor("#ffffff"))
+    p.setPen(ink)
     p.drawText(QRectF(0, 1, size, size), Qt.AlignmentFlag.AlignCenter, text)
 
 
-def _white_pen(width: float) -> QPen:
-    pen = QPen(QColor("#ffffff"), width)
+def _pen(ink: QColor, width: float) -> QPen:
+    pen = QPen(ink, width)
     pen.setCapStyle(Qt.PenCapStyle.RoundCap)
     pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
     return pen
 
 
-def _draw_check_glyph(p: QPainter, cx: float, cy: float) -> None:
+def _draw_check_glyph(p: QPainter, cx: float, cy: float, ink: QColor) -> None:
     """Draw a bold checkmark for the up-to-date/done state."""
-    p.setPen(_white_pen(6))
+    p.setPen(_pen(ink, 6))
     path = QPainterPath()
     path.moveTo(cx - 12, cy + 1)
     path.lineTo(cx - 3, cy + 10)
@@ -280,9 +327,9 @@ def _draw_check_glyph(p: QPainter, cx: float, cy: float) -> None:
     p.drawPath(path)
 
 
-def _draw_cross_glyph(p: QPainter, cx: float, cy: float) -> None:
+def _draw_cross_glyph(p: QPainter, cx: float, cy: float, ink: QColor) -> None:
     """Draw a bold cross for the failed state."""
-    p.setPen(_white_pen(6))
+    p.setPen(_pen(ink, 6))
     path = QPainterPath()
     path.moveTo(cx - 10, cy - 10)
     path.lineTo(cx + 10, cy + 10)
@@ -291,9 +338,9 @@ def _draw_cross_glyph(p: QPainter, cx: float, cy: float) -> None:
     p.drawPath(path)
 
 
-def _draw_clock_glyph(p: QPainter, cx: float, cy: float) -> None:
+def _draw_clock_glyph(p: QPainter, cx: float, cy: float, ink: QColor) -> None:
     """Draw a clock face for the checking/running state."""
-    p.setPen(_white_pen(5))
+    p.setPen(_pen(ink, 5))
     p.setBrush(Qt.BrushStyle.NoBrush)
     radius = 15.0
     p.drawEllipse(QRectF(cx - radius, cy - radius, radius * 2, radius * 2))
@@ -305,22 +352,24 @@ def _draw_clock_glyph(p: QPainter, cx: float, cy: float) -> None:
     p.drawPath(path)
 
 
-def _draw_ring_glyph(p: QPainter, cx: float, cy: float) -> None:
+def _draw_ring_glyph(p: QPainter, cx: float, cy: float, ink: QColor) -> None:
     """Draw a hollow circle for the pending state."""
-    p.setPen(_white_pen(5))
+    p.setPen(_pen(ink, 5))
     p.setBrush(Qt.BrushStyle.NoBrush)
     radius = 13.0
     p.drawEllipse(QRectF(cx - radius, cy - radius, radius * 2, radius * 2))
 
 
-def _draw_dash_glyph(p: QPainter, cx: float, cy: float) -> None:
+def _draw_dash_glyph(p: QPainter, cx: float, cy: float, ink: QColor) -> None:
     """Draw a horizontal dash for the skipped state."""
-    p.setPen(_white_pen(6))
+    p.setPen(_pen(ink, 6))
     p.drawLine(QPointF(cx - 11, cy), QPointF(cx + 11, cy))
 
 
-def _draw_triangle_glyph(p: QPainter, cx: float, cy: float, disc: QColor) -> None:
-    """Draw a warning triangle; body white, exclamation punched in the disc."""
+def _draw_triangle_glyph(
+    p: QPainter, cx: float, cy: float, disc: QColor, ink: QColor
+) -> None:
+    """Draw a warning triangle: ink body, exclamation punched in the disc colour."""
     p.setPen(Qt.PenStyle.NoPen)
     triangle = QPolygonF(
         [
@@ -329,9 +378,9 @@ def _draw_triangle_glyph(p: QPainter, cx: float, cy: float, disc: QColor) -> Non
             QPointF(cx + 15, cy + 11),
         ]
     )
-    p.setBrush(QColor("#ffffff"))
+    p.setBrush(ink)
     p.drawPolygon(triangle)
-    # Exclamation mark drawn in the disc color so it reads inside the triangle.
+    # Exclamation mark drawn in the disc colour so it reads inside the triangle.
     pen = QPen(disc, 4)
     pen.setCapStyle(Qt.PenCapStyle.RoundCap)
     p.setPen(pen)
@@ -343,10 +392,10 @@ def _draw_triangle_glyph(p: QPainter, cx: float, cy: float, disc: QColor) -> Non
     p.drawEllipse(QRectF(cx - 2, cy + 5, 4, 4))
 
 
-def _draw_reboot_glyph(p: QPainter, cx: float, cy: float) -> None:
+def _draw_reboot_glyph(p: QPainter, cx: float, cy: float, ink: QColor) -> None:
     """Draw a two-segment circular arrow suggesting a restart."""
     radius = 14.0
-    pen = QPen(QColor("#ffffff"), 4)
+    pen = QPen(ink, 4)
     pen.setCapStyle(Qt.PenCapStyle.RoundCap)
     p.setPen(pen)
     rect = QRectF(cx - radius, cy - radius, radius * 2, radius * 2)

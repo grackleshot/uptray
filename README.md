@@ -36,6 +36,7 @@ existing topgrade setup when you choose to update.
 - **Topgrade integration**: respects your `topgrade.toml` (including `misc.disable`, `misc.only`, and `topgrade.d/` drop-ins), launches in your preferred terminal
 - **Package navigation**: double-click a package in the updates dialog to open its upstream page. The tray menu keeps the same rows in the same places whatever the check found; while a snooze is on, its Snooze row becomes **Cancel snooze**
 - **Settings dialog**: three pages — **Checking**, **Running**, **Tray & alerts** — hold the interval (in minutes), sources including firmware and reboot, run mode, terminal priority, the tray's left-click action, snooze duration, icon style, notifications, quiet hours, and the autostart toggle, without touching TOML and without scrolling. Each setting explains itself right under its field; **Save** stays disabled while the quiet hours are invalid, and Restore Defaults resets the form
+- **One colour language** for the tray and the windows, taken from the desktop's light or dark theme: blue is work in progress or the update count, green is up to date, amber means a restart is required, red means a check failed, and each glyph meets a 4.5:1 contrast with its disc
 - **Colorblind-safe icon palette** (`tray.icon_style = "colorblind"`) plus a dedicated reboot-required icon
 - **Single instance**: a second tray launch exits instead of duplicating notifications
 - **Plugin architecture**: add custom checkers via entry points
