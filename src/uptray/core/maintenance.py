@@ -24,6 +24,12 @@ KIND_ORPHANS = "orphans"
 KIND_PACNEW = "pacnew"
 KIND_CACHE = "cache"
 
+# What addresses each kind of finding. Uptray copies a command for the user
+# to run in a terminal; it never runs one itself.
+ORPHANS_COMMAND = "sudo pacman -Rs $(pacman -Qdtq)"
+PACNEW_COMMAND = "sudo pacdiff"
+CACHE_COMMAND = "sudo paccache -r"
+
 
 @dataclass(frozen=True)
 class MaintenanceFinding:
@@ -32,6 +38,7 @@ class MaintenanceFinding:
     kind: str
     summary: str
     detail: list[str] = field(default_factory=list)
+    command: str = ""
 
 
 def find_orphans(runner: Runner | None = None) -> list[str]:
@@ -106,6 +113,7 @@ def maintenance_summary(
                 kind=KIND_ORPHANS,
                 summary=f"{count(len(orphans), 'orphan package')} installed",
                 detail=orphans[:20],
+                command=ORPHANS_COMMAND,
             )
         )
 
@@ -117,6 +125,7 @@ def maintenance_summary(
                 kind=KIND_PACNEW,
                 summary=count(len(config_files), "unmerged .pacnew/.pacsave file"),
                 detail=config_files[:20],
+                command=PACNEW_COMMAND,
             )
         )
 
@@ -128,6 +137,7 @@ def maintenance_summary(
             MaintenanceFinding(
                 kind=KIND_CACHE,
                 summary=f"Package cache is {gib:.1f} GiB (paccache can trim it)",
+                command=CACHE_COMMAND,
             )
         )
 

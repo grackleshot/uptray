@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import html
+from functools import partial
 from typing import TYPE_CHECKING
 
-from PySide6.QtCore import QPoint, QSize, Qt, QUrl
+from PySide6.QtCore import QPoint, QSize, Qt, QTimer, QUrl
 from PySide6.QtGui import (
     QColor,
     QDesktopServices,
@@ -28,6 +30,7 @@ from PySide6.QtWidgets import (
     QMenu,
     QProgressBar,
     QPushButton,
+    QScrollArea,
     QTabWidget,
     QTextEdit,
     QTreeWidget,
@@ -51,10 +54,11 @@ from uptray.gui.style import (
     restore_window_state,
     save_window_state,
     set_primary,
+    tag_card,
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Mapping
     from datetime import datetime
     from pathlib import Path
 
@@ -950,10 +954,62 @@ def _session_summary(counts: dict[str, int]) -> str:
     return ", ".join(parts)
 
 
+# What each copied maintenance command does, in one line, so the button that
+# copies it is not a leap of faith.
+_KIND_NOTES: Mapping[str, str] = {
+    "orphans": "Removes the packages that nothing depends on.",
+    "pacnew": "Walks through each .pacnew and .pacsave file so you can merge it.",
+    "cache": "Keeps the last three versions of each package in the cache.",
+}
+_DETAIL_LINES = 6
+_COPIED_FOR_MS = 2000
+
+
+def _finding_card(
+    finding: MaintenanceFinding, copy_command: Callable[[str, QPushButton], None]
+) -> QFrame:
+    """One finding as a card: what it is, what it involves, and the command for it."""
+    muted = colors()["muted"]
+
+    def muted_line(text: str) -> QLabel:
+        return QLabel(f'<span style="color:{muted}">{text}</span>')
+
+    card = QFrame()
+    tag_card(card)
+    row = QHBoxLayout(card)
+    row.setContentsMargins(12, 10, 12, 10)
+    row.setSpacing(12)
+    text = QVBoxLayout()
+    text.setSpacing(2)
+    title = QLabel(html.escape(finding.summary))
+    title_font = title.font()
+    title_font.setBold(True)
+    title.setFont(title_font)
+    text.addWidget(title)
+    for item in finding.detail[:_DETAIL_LINES]:
+        text.addWidget(muted_line(f"&nbsp;&nbsp;· {html.escape(item)}"))
+    more = len(finding.detail) - _DETAIL_LINES
+    if more > 0:
+        text.addWidget(muted_line(f"&nbsp;&nbsp;… and {more} more"))
+    note = _KIND_NOTES.get(finding.kind)
+    if note:
+        text.addWidget(muted_line(note))
+    text.addStretch()
+    row.addLayout(text, 1)
+    if finding.command:
+        button = QPushButton("Copy command")
+        button.setToolTip(finding.command)
+        button.clicked.connect(partial(copy_command, finding.command, button))
+        row.addWidget(button, 0, Qt.AlignmentFlag.AlignTop)
+    return card
+
+
 class MaintenanceDialog(QDialog):
     """Dialog showing post-update maintenance findings, or that there are none.
 
-    `_detail` holds the findings, so it exists only when there are some.
+    `_detail` holds the findings, so it exists only when there are some. Each
+    one comes with the command that addresses it, copied on request and never
+    run from here.
     """
 
     def __init__(
@@ -966,6 +1022,11 @@ class MaintenanceDialog(QDialog):
         self.setWindowTitle(f"{APP_NAME} — Maintenance")
         self.setMinimumSize(560, 400)
         tokens = colors()
+        self._copied_button: QPushButton | None = None
+        self._copied_timer = QTimer(self)
+        self._copied_timer.setSingleShot(True)
+        self._copied_timer.setInterval(_COPIED_FOR_MS)
+        self._copied_timer.timeout.connect(self._restore_copy_button)
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(16, 16, 16, 12)
@@ -978,17 +1039,27 @@ class MaintenanceDialog(QDialog):
                     "Post-update cleanup worth running soon",
                 )
             )
-            self._detail = QTextEdit()
-            self._detail.setReadOnly(True)
-            parts: list[str] = []
+            self._detail = QWidget()
+            rows = QVBoxLayout(self._detail)
+            rows.setContentsMargins(0, 0, 0, 0)
+            rows.setSpacing(8)
             for finding in findings:
-                body = "<br>".join(
-                    f'<span style="color:{tokens["muted"]}">&nbsp;&nbsp;· {detail}</span>'
-                    for detail in finding.detail
+                rows.addWidget(_finding_card(finding, self._copy_command))
+            rows.addStretch()
+            scroll = QScrollArea()
+            scroll.setWidgetResizable(True)
+            scroll.setFrameShape(QFrame.Shape.NoFrame)
+            scroll.setStyleSheet(
+                "QScrollArea, QScrollArea > QWidget > QWidget { background: transparent; }"
+            )
+            scroll.setWidget(self._detail)
+            layout.addWidget(scroll, 1)
+            layout.addWidget(
+                QLabel(
+                    f'<span style="color:{tokens["muted"]}">Uptray copies these commands for '
+                    "a terminal. It never runs them.</span>"
                 )
-                parts.append(f"<b>{finding.summary}</b>" + (f"<br>{body}" if body else ""))
-            self._detail.setHtml("<br><br>".join(parts))
-            layout.addWidget(self._detail, 1)
+            )
         else:
             layout.addWidget(
                 _make_header(f'<span style="color:{tokens["success"]}">All clean</span>')
@@ -1009,3 +1080,20 @@ class MaintenanceDialog(QDialog):
         btn_row.addStretch()
         btn_row.addWidget(btn_close)
         layout.addLayout(btn_row)
+
+    def _copy_command(self, command: str, button: QPushButton) -> None:
+        """Put the command on the clipboard; the button that did it says so for a moment."""
+        clipboard = QApplication.clipboard()
+        if clipboard is None:
+            return
+        clipboard.setText(command)
+        self._restore_copy_button()
+        self._copied_button = button
+        button.setText("Copied")
+        self._copied_timer.start()
+
+    def _restore_copy_button(self) -> None:
+        if self._copied_button is not None:
+            self._copied_button.setText("Copy command")
+            self._copied_button = None
+        self._copied_timer.stop()

@@ -351,18 +351,51 @@ def test_history_dialog_empty_state(qapp) -> None:  # noqa: ANN001
     assert dialog._detail.toPlainText() == "No recorded upgrade sessions found."
 
 
-def test_maintenance_dialog_lists_findings(qapp) -> None:  # noqa: ANN001
+def test_maintenance_dialog_lists_findings_with_their_commands(qapp) -> None:  # noqa: ANN001
+    """The dialog used to list findings and offer only Close."""
+    from PySide6.QtWidgets import QApplication
+
     findings = [
         MaintenanceFinding(
             kind="orphans",
-            summary="2 orphan package(s) installed",
+            summary="2 orphan packages installed",
             detail=["foo", "bar"],
-        )
+            command="sudo pacman -Rs $(pacman -Qdtq)",
+        ),
+        MaintenanceFinding(
+            kind="cache", summary="Package cache is 4.2 GiB", command="sudo paccache -r"
+        ),
     ]
     dialog = MaintenanceDialog(findings)
 
-    assert "2 orphan package(s) installed" in dialog._detail.toPlainText()
-    assert "foo" in dialog._detail.toPlainText()
+    texts = _labels(dialog)
+    assert "2 orphan packages installed" in texts
+    assert "&nbsp;&nbsp;· foo" in texts
+    assert "Removes the packages that nothing depends on." in texts
+    copy_buttons = [b for b in dialog.findChildren(QPushButton) if b.toolTip()]
+    assert [button.toolTip() for button in copy_buttons] == [
+        "sudo pacman -Rs $(pacman -Qdtq)",
+        "sudo paccache -r",
+    ]
+
+    copy_buttons[0].click()
+    clipboard = QApplication.clipboard()
+    assert clipboard is not None
+    assert clipboard.text() == "sudo pacman -Rs $(pacman -Qdtq)"
+    assert copy_buttons[0].text() == "Copied"
+    assert copy_buttons[1].text() == "Copy command"
+    dialog._copied_timer.stop()
+    dialog._restore_copy_button()
+    assert copy_buttons[0].text() == "Copy command"
+
+    many = [f"orphan-{index}" for index in range(14)]
+    long_dialog = MaintenanceDialog(
+        [MaintenanceFinding("orphans", "14 orphan packages installed", many, "sudo pacman -Rs")]
+    )
+    long_texts = _labels(long_dialog)
+    assert "orphan-5" in [text.replace("&nbsp;&nbsp;· ", "") for text in long_texts]
+    assert not any("orphan-6" in text for text in long_texts)  # six lines, then a count
+    assert "&nbsp;&nbsp;… and 8 more" in long_texts
 
 
 def test_maintenance_dialog_clean_state(qapp) -> None:  # noqa: ANN001
@@ -376,6 +409,8 @@ def test_maintenance_dialog_clean_state(qapp) -> None:  # noqa: ANN001
         "No orphan packages and no unmerged .pacnew or .pacsave files, "
         "and the package cache is under 2 GiB."
     ) in texts
+    assert not hasattr(dialog, "_detail")
+    assert not [b for b in dialog.findChildren(QPushButton) if b.text() == "Copy command"]
     assert set(_buttons(dialog)) == {"Close"}
 
 
