@@ -22,6 +22,7 @@ from PySide6.QtGui import (
     QTextCursor,
 )
 from PySide6.QtWidgets import (
+    QApplication,
     QButtonGroup,
     QFrame,
     QHBoxLayout,
@@ -991,10 +992,16 @@ class RunWindow(QMainWindow):
         elif not self._announced_pty_prompt:
             self._announced_pty_prompt = True
             self._notify_if_unseen("Topgrade needs your answer", self._prompt_label.text())
+        # No focus grab. The notification and the taskbar's attention mark say
+        # that the window is waiting; the user comes to it when they are ready.
         if self.isHidden() or self.isMinimized():
-            self.showNormal()
-            self.raise_()
-            self.activateWindow()
+            self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+            try:
+                self.showNormal()
+            finally:
+                self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, False)
+        if not self.isActiveWindow():
+            QApplication.alert(self)  # until the window is activated
         self.focus_pending_input()
 
     def _render_decision(self) -> None:

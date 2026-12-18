@@ -595,17 +595,26 @@ def test_typed_prompt_answer_is_sent_to_terminal(qapp, tmp_path) -> None:  # noq
     window.close()
 
 
-def test_prompt_brings_back_a_hidden_window(qapp, tmp_path) -> None:  # noqa: ANN001
+def test_prompt_brings_back_a_hidden_window(qapp, tmp_path, monkeypatch) -> None:  # noqa: ANN001
+    """It comes back without taking the keyboard, which the window manager may refuse anyway."""
+    from PySide6.QtCore import Qt
+
     from uptray.core.topgrade_session import PromptRequest
 
     window = RunWindow(
         Config(run_mode="simple"), command=_fake_command(tmp_path), runs_dir=tmp_path / "runs"
     )
+    grabs: list[str] = []
+    monkeypatch.setattr(window, "activateWindow", lambda: grabs.append("activate"))
+    monkeypatch.setattr(window, "raise_", lambda: grabs.append("raise"))
     assert window.isHidden()
 
     window._on_session_event(PromptRequest(question="Continue? [y/N]:"))
 
     assert window.isVisible()
+    assert grabs == []
+    assert not window.testAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
+    assert window.focusWidget() is window._btn_prompt_no  # ready for when it is activated
     window.shutdown()
 
 
@@ -1198,3 +1207,22 @@ def test_prompt_that_advertises_a_default_says_what_enter_sends(qapp, tmp_path) 
     assert not window._prompt_hint.isHidden()
     assert not window._prompt_key_buttons
     window.close()
+
+
+def test_a_prompt_on_a_visible_window_neither_raises_nor_activates_it(
+    qapp, qtbot, tmp_path, monkeypatch  # noqa: ANN001
+) -> None:
+    """The taskbar's attention mark replaces the raise and the focus request."""
+    from uptray.core.topgrade_session import PromptRequest
+
+    window = _running_window(qtbot, tmp_path)
+    grabs: list[str] = []
+    monkeypatch.setattr(window, "activateWindow", lambda: grabs.append("activate"))
+    monkeypatch.setattr(window, "raise_", lambda: grabs.append("raise"))
+    try:
+        window._on_session_event(PromptRequest(question="Continue? [y/N]:"))
+
+        assert grabs == []
+        assert window.focusWidget() is window._btn_prompt_no
+    finally:
+        window.shutdown()
