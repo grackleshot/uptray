@@ -35,7 +35,7 @@ from uptray.core.config import save_run_mode
 from uptray.core.logging import get_logger
 from uptray.core.notifications import send_message
 from uptray.core.run_history import prune_runs
-from uptray.core.run_metadata import describe_run_scope
+from uptray.core.run_metadata import describe_run_scope, recent_step_medians
 from uptray.core.topgrade_session import (
     AskpassExpired,
     AskpassRequest,
@@ -99,6 +99,15 @@ def _format_elapsed(seconds: int) -> str:
     return f"{minutes}:{secs:02d}"
 
 
+def _duration_label(seconds: float, *, approximate: bool = False) -> str:
+    minutes, secs = divmod(round(seconds), 60)
+    if not minutes:
+        return f"{secs}s"
+    if approximate:
+        return f"{round(seconds / 60)} min"
+    return f"{minutes}m {secs:02d}s"
+
+
 def _bounded(text: str, limit: int) -> str:
     """Keep the end of a very long line, where the result often appears."""
     if len(text) <= limit:
@@ -158,6 +167,8 @@ class RunWindow(QMainWindow):
         self._step_order: list[str] = []
         self._step_items: dict[str, QListWidgetItem] = {}
         self._current_step: str | None = None
+        self._step_started = 0.0
+        self._medians: dict[str, float] = {}
         self._failed_step: str | None = None
         self._returncode: int | None = None
         self._log_path: Path | None = None
@@ -496,6 +507,7 @@ class RunWindow(QMainWindow):
                 return
             command = [topgrade, *self._extra_args]
 
+        self._medians = recent_step_medians(self._runs_dir, self._scope)
         self._started_at = self._last_output = time.monotonic()
         self._refresh_subtitle()
         try:
@@ -615,6 +627,9 @@ class RunWindow(QMainWindow):
         title = "Previewing changes" if self._is_dry_run else "Updating your computer…"
         status = "Previewing changes" if self._is_dry_run else "Updating"
         detail = "Starting Topgrade…" if not self._step_order else "Running Topgrade…"
+        remaining = sum(
+            seconds for name, seconds in self._medians.items() if name not in self._steps
+        )
         if self._current_step is not None:
             step = _bounded(self._current_step, 100)
             ordinal = self._step_order.index(self._current_step) + 1
@@ -623,9 +638,20 @@ class RunWindow(QMainWindow):
                 detail = f"Step {ordinal} · {step}"
             else:
                 title, detail = step, f"Step {ordinal} · In progress"
+            elapsed = time.monotonic() - self._step_started
+            expected = self._medians.get(self._current_step)
+            if expected is not None:
+                remaining += max(0, expected - elapsed)
+                if elapsed >= max(expected * 2, expected + 10):
+                    usual = _duration_label(expected)
+                    detail += f" · usually {usual}, now {_duration_label(elapsed)}"
             silent = int(time.monotonic() - self._last_output)
             if silent >= SILENCE_HINT_S:
                 detail += f" · no output for {_format_elapsed(silent)}"
+        if remaining > 0:
+            estimate = f"about {_duration_label(max(1, remaining), approximate=True)} left"
+            detail += f" · {estimate}"
+            status = f"{status[:60]} · {estimate}"
         self._set_state("running", title, detail, status=status)
 
     def _track_percentage(self, event: StepEvent) -> None:
@@ -703,6 +729,8 @@ class RunWindow(QMainWindow):
             self._step_order.append(event.name)
         self._steps[event.name] = event
         if event.status == "running":
+            if self._current_step != event.name:
+                self._step_started = self._last_output
             self._current_step = event.name
         elif self._current_step == event.name:
             self._current_step = None
@@ -777,6 +805,8 @@ class RunWindow(QMainWindow):
             self._step_items[name] = item
             self._step_list.addItem(item)
             self._step_list.scrollToBottom()
+        if step.duration_s is not None:
+            word += f" · {_duration_label(step.duration_s)}"
         item.setText(f"{name}\n{word}")
         item.setIcon(status_pixmap(icon_kind, ICON_SM))
         item.setToolTip(f"{name} · {word}\n{step.reason or step.latest_line}".strip())

@@ -125,6 +125,7 @@ class StepEvent:
     latest_line: str = ""
     reason: str | None = None
     kind: SessionEventKind = SessionEventKind.STEP
+    duration_s: float | None = None
 
 
 @dataclass(frozen=True)
@@ -558,6 +559,9 @@ class TopgradeSession:
         self._askpass_thread: threading.Thread | None = None
         self._stop = threading.Event()
         self._parser = _ParserState()
+        self._retried_or_failed: set[str] = set()
+        self._step_starts: dict[str, float] = {}
+        self._step_durations: dict[str, float] = {}
         self._parsing_enabled = True
         self._returncode: int | None = None
         self._cancelled = False
@@ -770,6 +774,16 @@ class TopgradeSession:
             self.wait(timeout=2)
 
     def _emit(self, event: SessionEvent) -> None:
+        if isinstance(event, StepEvent):
+            if event.status == "running":
+                self._step_starts.setdefault(event.name, time.monotonic())
+            else:
+                if event.status == "failed":
+                    self._retried_or_failed.add(event.name)
+                started = self._step_starts.pop(event.name, None)
+                if started is not None:
+                    self._step_durations[event.name] = time.monotonic() - started
+                event.duration_s = self._step_durations.get(event.name)
         if isinstance(event, RetryPrompt):
             with self._process_lock:
                 self._waiting_retry = True
@@ -796,6 +810,9 @@ class TopgradeSession:
         with self._process_lock:
             self._pid = None
             cancelled = self._cancelled
+        if code == 0 and not cancelled:
+            for name in tuple(self._step_starts):
+                self._emit(StepEvent(name=name, status="ended"))
         record = RunMetadata(
             path=self._log_path,
             scope=self._scope,
@@ -805,6 +822,10 @@ class TopgradeSession:
             cancelled=cancelled,
             transcript_incomplete=self._transcript_incomplete,
             failed_steps=self._parser.failed_steps,
+            step_durations={
+                name: seconds for name, seconds in self._step_durations.items()
+                if name not in self._retried_or_failed and self._parser.steps.get(name) != "skipped"
+            },
         )
         try:
             save_metadata(self._metadata_path, record)

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import stat
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Literal
 
@@ -41,6 +41,7 @@ class RunSummary:
     finished: datetime | None = None
     returncode: int | None = None
     transcript_incomplete: bool = False
+    step_durations: dict[str, float] = field(default_factory=dict)
 
 
 def _started_from(path: Path, fallback: float) -> datetime:
@@ -73,6 +74,7 @@ def _summarize_metadata(record: RunMetadata) -> RunSummary:
         outcome=outcome,
         failed_steps=record.failed_steps,
         scope=record.scope,
+        step_durations=record.step_durations,
         finished=record.finished,
         returncode=record.returncode,
         transcript_incomplete=record.transcript_incomplete or not record.path.is_file(),

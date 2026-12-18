@@ -711,7 +711,11 @@ class RunLogsPanel(QWidget):
         for run in runs:
             label = _run_label(run)
             item = QListWidgetItem(f"● {label}" if run.path == current else label, self._list)
-            item.setToolTip(label)
+            timings = [
+                f"{name} · {_format_duration(seconds)}"
+                for name, seconds in run.step_durations.items()
+            ]
+            item.setToolTip("\n".join([label, *timings]))
         self._list.currentRowChanged.connect(self._show_row)
         body.addWidget(self._list, 2)
         self._text = QTextEdit()

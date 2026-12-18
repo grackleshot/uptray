@@ -566,6 +566,8 @@ def test_silent_step_gets_no_output_hint(qapp, qtbot, tmp_path) -> None:  # noqa
     window._refresh_subtitle()
 
     assert "no output for 3:20" in window._subtitle_label.text()
+    assert "left" not in window._subtitle_label.text()
+    assert "left" not in window.monitor_status
     window.shutdown()
 
 
@@ -952,3 +954,29 @@ def test_checked_toggle_is_a_quiet_on_state_not_the_primary_fill(qapp, qtbot, tm
     assert QColor(fill).name() != QColor(tokens["accent"]).name()
     assert QColor(fill).name() == QColor(tokens["card2"]).name()
     window.close()
+
+
+def test_same_scope_estimate_and_slow_hint(qapp, qtbot, tmp_path: Path) -> None:  # noqa: ANN001
+    from datetime import datetime, timezone
+
+    from uptray.core.run_metadata import RunMetadata, metadata_path, save_metadata
+    from uptray.core.topgrade_session import StepEvent
+
+    log = tmp_path / "runs" / "previous.log"
+    now = datetime.now(timezone.utc)
+    record = RunMetadata(
+        log, "Full update", now, now, 0, False, False, (), {"Slow": 20, "Next": 60},
+    )
+    save_metadata(metadata_path(log), record)
+    window = _running_window(qtbot, tmp_path)
+    try:
+        assert "about 1 min left" in window._subtitle_label.text()
+        assert "about 1 min left" in window.monitor_status
+        window._step_started -= 45
+        window._tick()
+        assert "usually 20s, now " in window._subtitle_label.text()
+        assert "about 1 min left" in window.monitor_status
+        window._on_session_event(StepEvent("Slow", "ended", duration_s=45))
+        assert "45s" in window._step_items["Slow"].text()
+    finally:
+        window.shutdown()
