@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import replace
 from typing import TYPE_CHECKING
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QSize, Qt
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -84,12 +84,30 @@ def _field(
     return box
 
 
+class _Page(QScrollArea):
+    """A tab page that never asks for less height than its own content does.
+
+    Qt's own size hint for a resizable scroll area can come out shorter than
+    its content's: under Liberation Sans and DejaVu Sans, "Tray & alerts" asked
+    for 336px around 368px of rows. The dialog then opened too short and the
+    page grew a scrollbar over its last row. Under Noto Sans it did not, which
+    is why this only showed up on CI.
+    """
+
+    def sizeHint(self) -> QSize:  # noqa: N802
+        hint = super().sizeHint()
+        content = self.widget()
+        if content is not None:
+            hint.setHeight(max(hint.height(), content.sizeHint().height()))
+        return hint
+
+
 def _page() -> tuple[QScrollArea, QFormLayout]:
     """An empty tab page: a column of labels, each next to its own field.
 
     The page scrolls only on a screen too short to show it whole.
     """
-    scroll = QScrollArea()
+    scroll = _Page()
     scroll.setWidgetResizable(True)
     scroll.setFrameShape(QFrame.Shape.NoFrame)
     scroll.setStyleSheet(

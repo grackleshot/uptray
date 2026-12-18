@@ -185,6 +185,44 @@ def test_settings_has_three_pages_that_need_no_scrolling(qapp, qtbot) -> None:  
         assert tabs.widget(index).isAncestorOf(widget), (index, widget)
 
 
+def test_pages_need_no_scrolling_under_other_fonts_too(qapp, qtbot) -> None:  # noqa: ANN001
+    """The pages fit under Noto Sans by luck of its metrics. Under Liberation
+    Sans and DejaVu Sans, Qt sized the scroll area shorter than its own content
+    and the last row sat under a scrollbar."""
+    from PySide6.QtGui import QFont, QFontDatabase
+
+    installed = QFontDatabase.families()
+    others = [
+        family
+        for family in ("Liberation Sans", "DejaVu Sans", "Arimo", "Ubuntu", "Cantarell")
+        if family in installed
+    ]
+    if not others:
+        pytest.skip("no other sans-serif font is installed")
+    default = qapp.font()
+    try:
+        for family in others:
+            qapp.setFont(QFont(family, 9))
+            dialog = SettingsDialog(_sample_config())
+            qtbot.addWidget(dialog)
+            dialog.show()
+            dialog.resize(dialog.sizeHint())
+
+            tabs = dialog._tabs
+            for index in range(tabs.count()):
+                tabs.setCurrentIndex(index)
+                page = tabs.widget(index)
+                qtbot.waitUntil(
+                    lambda page=page: page.verticalScrollBar().maximum() > 0
+                    or page.widget().height() == page.viewport().height()
+                )
+                assert page.verticalScrollBar().maximum() == 0, (family, tabs.tabText(index))
+            assert dialog.sizeHint().height() < 700, family
+            dialog.close()
+    finally:
+        qapp.setFont(default)
+
+
 def test_caption_sits_with_its_own_field(qapp, qtbot) -> None:  # noqa: ANN001
     """A caption is a few pixels under its control and a full row gap above the next."""
     dialog = SettingsDialog(_sample_config())
