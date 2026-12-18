@@ -52,7 +52,7 @@ from uptray.core.topgrade_session import (
 )
 from uptray.gui.diagnose_panel import DiagnosePanel
 from uptray.gui.dialog import ReviewLogDialog
-from uptray.gui.icons import ICON_LG, ICON_MD, ICON_SM, IconCache, spinner_pixmaps, status_pixmap
+from uptray.gui.icons import ICON_LG, ICON_SM, spinner_pixmaps, status_pixmap
 from uptray.gui.run_prompt_bar import build_prompt_bar
 from uptray.gui.run_simple_page import build_simple_page
 from uptray.gui.style import (
@@ -198,7 +198,6 @@ class RunWindow(QMainWindow):
         layout = QVBoxLayout(root)
         layout.setContentsMargins(16, 12, 16, 12)
         layout.setSpacing(8)
-        layout.addLayout(self._build_toolbar(tokens))
         layout.addLayout(self._build_status(tokens))
 
         self._progress = QProgressBar()
@@ -241,18 +240,9 @@ class RunWindow(QMainWindow):
         QTimer.singleShot(0, self._start)
 
     def _build_toolbar(self, tokens: dict[str, str]) -> QHBoxLayout:
+        """The view controls, shown at the right of the status row."""
         toolbar = QHBoxLayout()
         toolbar.setSpacing(8)
-        icon = QLabel()
-        icon.setPixmap(IconCache(self._cfg.tray.icon_style).application().pixmap(ICON_MD))
-        toolbar.addWidget(icon)
-        brand = QLabel("Uptray")
-        brand_font = brand.font()
-        brand_font.setPointSizeF(brand_font.pointSizeF() + 2)
-        brand_font.setBold(True)
-        brand.setFont(brand_font)
-        toolbar.addWidget(brand)
-        toolbar.addStretch()
 
         self._btn_steps = QPushButton("Steps")
         self._btn_steps.setCheckable(True)
@@ -326,6 +316,11 @@ class RunWindow(QMainWindow):
         state_box.addWidget(self._subtitle_label)
         header.addLayout(state_box, 1)
 
+        # The toolbar sits at the right of the status, above the elapsed time,
+        # so the state is the first thing the eye meets.
+        side = QVBoxLayout()
+        side.setSpacing(6)
+        side.addLayout(self._build_toolbar(tokens))
         elapsed = QVBoxLayout()
         elapsed.setSpacing(1)
         elapsed_title = QLabel("Elapsed time")
@@ -340,7 +335,8 @@ class RunWindow(QMainWindow):
         elapsed_font.setBold(True)
         self._elapsed_label.setFont(elapsed_font)
         elapsed.addWidget(self._elapsed_label)
-        header.addLayout(elapsed)
+        side.addLayout(elapsed)
+        header.addLayout(side)
         return header
 
     def _build_body(self, tokens: dict[str, str]) -> QSplitter:

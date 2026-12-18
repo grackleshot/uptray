@@ -194,11 +194,15 @@ def _build_qss(tokens: Mapping[str, str]) -> str:
         background: {t['danger_bg']};
         border-color: {t['danger']};
     }}
+    /* A checked toggle is "on", not the main action: neutral tint, never the accent fill. */
     QPushButton:checked {{
-        background: {t['accent']};
-        color: {t['accent_text']};
-        border-color: {t['accent']};
-        font-weight: 600;
+        background: {t['card2']};
+        color: {t['text']};
+        border-color: {t['muted']};
+    }}
+    QPushButton:checked:focus {{
+        border: 2px solid {t['accent']};
+        padding: 5px 13px;
     }}
     QLineEdit, QComboBox, QSpinBox, QPlainTextEdit {{
         background: {t['card']};

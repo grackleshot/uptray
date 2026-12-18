@@ -8,6 +8,8 @@ import pytest
 
 pytest.importorskip("PySide6")
 
+from PySide6.QtWidgets import QWidget  # noqa: E402
+
 from uptray.core.models import Config  # noqa: E402
 from uptray.gui.run_window import RunWindow  # noqa: E402
 
@@ -895,4 +897,58 @@ def test_log_open_failure_prevents_launch_and_reports_startup_error(
     assert window.monitor_status == "Could not start"
     assert not window.is_active
     assert window._btn_try_again.isVisible()
+    window.close()
+
+
+def test_header_leads_with_the_state_and_holds_no_brand(
+    qapp, qtbot, tmp_path, monkeypatch  # noqa: ANN001
+) -> None:
+    """The top-left used to be a static "Uptray" block; the state owns that spot now."""
+    from PySide6.QtCore import QPoint
+    from PySide6.QtWidgets import QLabel
+
+    window = RunWindow(
+        Config(run_mode="simple"),
+        command=_fake_command(tmp_path),
+        runs_dir=tmp_path / "runs",
+    )
+    window.show()
+    qtbot.waitUntil(lambda: window._returncode is not None, timeout=5000)
+
+    def pos(widget: QWidget) -> QPoint:
+        return widget.mapTo(window, QPoint(0, 0))
+
+    assert not [label for label in window.findChildren(QLabel) if label.text() == "Uptray"]
+    assert pos(window._state_icon).x() == 16  # nothing sits left of the state
+    assert pos(window._state_label).y() < pos(window._progress).y()
+    assert pos(window._btn_steps).y() < pos(window._progress).y()  # toolbar shares the row
+    assert pos(window._elapsed_label).y() > pos(window._btn_steps).y()  # elapsed sits below it
+    elapsed_right = pos(window._elapsed_label).x() + window._elapsed_label.width()
+    modes = window._mode_verbose.parentWidget()  # the segmented frame around the buttons
+    assert modes is not None
+    toolbar_right = pos(modes).x() + modes.width()
+    assert abs(elapsed_right - toolbar_right) <= 1  # one right edge
+    window.close()
+
+
+def test_checked_toggle_is_a_quiet_on_state_not_the_primary_fill(qapp, qtbot, tmp_path) -> None:  # noqa: ANN001
+    """Steps is a view toggle; filled with accent it read as the main action."""
+    from PySide6.QtGui import QColor
+
+    from uptray.gui.style import colors
+
+    window = RunWindow(
+        Config(run_mode="simple"),
+        command=_fake_command(tmp_path),
+        runs_dir=tmp_path / "runs",
+    )
+    window.show()
+    qtbot.waitUntil(lambda: window._returncode is not None, timeout=5000)
+    assert window._btn_steps.isChecked()
+    image = window._btn_steps.grab().toImage()
+    fill = image.pixelColor(4, image.height() // 2)
+    tokens = colors()
+
+    assert QColor(fill).name() != QColor(tokens["accent"]).name()
+    assert QColor(fill).name() == QColor(tokens["card2"]).name()
     window.close()
