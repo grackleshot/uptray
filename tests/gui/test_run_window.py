@@ -1500,3 +1500,136 @@ def test_a_step_topgrade_moved_on_from_is_unconfirmed(qapp, qtbot, tmp_path) -> 
         assert mark("Second") == status_pixmap("unconfirmed", 16).toImage()
     finally:
         window.shutdown()
+
+
+def test_quiet_run_alert_uses_raw_output_and_can_snooze(
+    qapp, qtbot, tmp_path, sent_messages, monkeypatch,
+) -> None:
+    from PySide6.QtWidgets import QMenu
+
+    from uptray.core.topgrade_session import OutputChunk
+
+    window = _running_window(qtbot, tmp_path)
+    try:
+        window.hide()
+        window._last_output -= 290
+        window._tick()
+        assert window._quiet.isHidden()
+        window._last_output -= 11
+        window._tick()
+        window._tick()
+        assert window.isVisible()
+        assert window._quiet.isVisible()
+        assert window._quiet.exclude.isHidden()
+        assert window._quiet.interrupt.isHidden()
+        assert "Slow" in window._quiet.title.text()
+        assert len(sent_messages) == 1
+        assert "no output" in sent_messages[0][1]
+        window._quiet.inspect.click()
+        assert window._stack.currentIndex() == 1
+        assert window._quiet.isVisible()
+        menu = window._quiet.findChild(QMenu)
+        menu.actions()[1].trigger()
+        window._tick()
+        assert window._quiet.isHidden()
+        window._remind_at -= 301
+        window._tick()
+        assert window._quiet.isVisible()
+        window._on_session_event(OutputChunk("partial line without a newline"))
+        window._tick()
+        assert window._quiet.isHidden()
+        assert "no output" not in window._subtitle_label.text()
+    finally:
+        window.shutdown()
+
+
+def test_quiet_alert_yields_to_questions_and_pagers(
+    qapp, qtbot, tmp_path, sent_messages,
+) -> None:
+    from uptray.core.topgrade_session import PagerClosed, PagerOpened, PromptRequest
+
+    window = _running_window(qtbot, tmp_path)
+    try:
+        window._last_output -= 330
+        window._tick()
+        assert window._quiet.isVisible()
+        window._on_session_event(PagerOpened("less"))
+        assert window._quiet.isHidden()
+        window._last_output -= 600
+        window._tick()
+        assert window._quiet.isHidden()
+        window._on_session_event(PagerClosed())
+        window._tick()
+        assert window._quiet.isHidden()
+        window._on_session_event(PromptRequest("Continue? [y/N]"))
+        window._last_output -= 600
+        window._tick()
+        assert window._quiet.isHidden()
+        assert window._prompt_bar.isVisible()
+    finally:
+        window.shutdown()
+
+
+def test_quiet_run_exclusion_requires_confirmation(
+    qapp, qtbot, tmp_path, monkeypatch,
+) -> None:
+    from PySide6.QtWidgets import QMessageBox
+
+    from uptray.core.topgrade_config import exclusion_path
+    from uptray.core.topgrade_session import StepEvent
+
+    window = _running_window(qtbot, tmp_path)
+    try:
+        window._on_session_event(StepEvent("Antigravity extensions", "running"))
+        window._last_output -= 320
+        window._tick()
+        path = exclusion_path("Antigravity extensions")
+        assert path.is_relative_to(tmp_path)
+        assert window._quiet.exclude.isVisible()
+        monkeypatch.setattr(QMessageBox, "question", lambda *_: QMessageBox.StandardButton.No)
+        window._quiet.exclude.click()
+        assert not path.exists()
+        monkeypatch.setattr(QMessageBox, "question", lambda *_: QMessageBox.StandardButton.Yes)
+        window._quiet.exclude.click()
+        assert path.read_text() == '[misc]\ndisable = ["antigravity"]\n'
+        assert window._quiet.exclude.isHidden()
+        assert window._session.running
+    finally:
+        window.shutdown()
+
+
+def test_quiet_run_rechecks_version_probe_after_confirmation(
+    qapp, qtbot, tmp_path, monkeypatch,
+) -> None:
+    from PySide6.QtWidgets import QMessageBox
+
+    from uptray.core.topgrade_session import OutputChunk
+
+    window = _running_window(qtbot, tmp_path)
+    calls = []
+
+    def probe(*, interrupt_pid=None):
+        calls.append(interrupt_pid)
+        return 42
+
+    def resumed(*_):
+        window._on_session_event(OutputChunk("working"))
+        return QMessageBox.StandardButton.Yes
+
+    try:
+        monkeypatch.setattr(window._session, "version_probe", probe)
+        window._last_output -= 320
+        window._tick()
+        assert window._quiet.interrupt.isVisible()
+        assert "Antigravity" in window._quiet.title.text()
+        monkeypatch.setattr(QMessageBox, "question", resumed)
+        window._quiet.interrupt.click()
+        assert calls == [None]
+        window._last_output -= 320
+        window._tick()
+        monkeypatch.setattr(QMessageBox, "question", lambda *_: QMessageBox.StandardButton.Yes)
+        window._quiet.interrupt.click()
+        assert calls == [None, None, 42]
+        assert not window._quiet.interrupt.isEnabled()
+    finally:
+        window.shutdown()

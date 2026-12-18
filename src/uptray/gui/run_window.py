@@ -67,6 +67,8 @@ from uptray.core.topgrade_session import (
 from uptray.gui.diagnose_panel import DiagnosePanel
 from uptray.gui.dialog import ReviewLogDialog
 from uptray.gui.icons import ICON_LG, ICON_SM, spinner_pixmaps, status_pixmap
+from uptray.gui.quiet_run import QuietRunBar
+from uptray.gui.run_output import RunOutput
 from uptray.gui.run_prompt_bar import build_prompt_bar
 from uptray.gui.run_simple_page import build_simple_page
 from uptray.gui.style import (
@@ -91,6 +93,7 @@ if TYPE_CHECKING:
 _log = get_logger("run_window")
 
 SILENCE_HINT_S = 120
+SILENCE_ALERT_S = 5 * 60
 _COMPACT_WIDTH = 750
 _ACTIVITY_LINES = 6
 _ACTIVITY_CHARS = 1000
@@ -244,6 +247,12 @@ class RunWindow(QMainWindow):
         self._scope = describe_run_scope(self._extra_args)
         self._is_dry_run = self._scope.startswith("Preview")
         self._last_output = time.monotonic()
+        self._remind_at = 0.0
+        self._probe_pid: int | None = None
+        self._output = RunOutput()
+        self._flush_timer = QTimer(self)
+        self._flush_timer.setSingleShot(True)
+        self._flush_timer.timeout.connect(self._flush_output)
         self._session: TopgradeSession | None = None
         self._steps: dict[str, StepEvent] = {}
         self._step_order: list[str] = []
@@ -325,6 +334,12 @@ class RunWindow(QMainWindow):
         )
         self._warning_label.hide()
         layout.addWidget(self._warning_label)
+
+        self._quiet = QuietRunBar(tokens)
+        self._quiet.inspect_requested.connect(lambda: self._set_mode("verbose"))
+        self._quiet.wait_requested.connect(self._snooze_quiet)
+        self._quiet.interrupt_requested.connect(self._interrupt_probe)
+        layout.addWidget(self._quiet)
 
         body = self._build_body(tokens)
         self._mono_format.setFontPointSize(self._activity.font().pointSizeF())
@@ -577,6 +592,7 @@ class RunWindow(QMainWindow):
         self._mode_simple.setChecked(simple)
         self._mode_verbose.setChecked(not simple)
         self._stack.setCurrentIndex(0 if simple else 1)
+        self._quiet.inspect.setVisible(simple)
         if self._cfg.run_mode != mode:
             self._cfg.run_mode = mode
             try:
@@ -607,7 +623,9 @@ class RunWindow(QMainWindow):
             command = [topgrade, *self._extra_args]
 
         self._medians = recent_step_medians(self._runs_dir, self._scope)
-        self._started_at = self._last_output = time.monotonic()
+        self._output = RunOutput()
+        self._record_output()
+        self._started_at = self._last_output
         self._refresh_subtitle()
         try:
             self._session = TopgradeSession(
@@ -700,8 +718,69 @@ class RunWindow(QMainWindow):
 
     def _tick(self) -> None:
         self._update_elapsed()
-        if self._decision is None:
+        if not self.is_active or self._blocked or self._cancelling:
+            return
+        self._refresh_subtitle()
+        now = time.monotonic()
+        silent = int(now - self._last_output)
+        if silent < SILENCE_ALERT_S or now < self._remind_at:
+            return
+        step = self._current_step or ""
+        first = self._quiet.isHidden()
+        if first and self._session is not None:
+            self._probe_pid = self._session.version_probe()
+        if self._probe_pid is not None:
+            step = "Antigravity extensions"
+        self._quiet.present(
+            _bounded(step, 100), _format_elapsed(silent), probe=self._probe_pid is not None
+        )
+        if first:
             self._refresh_subtitle()
+            self._notify_if_unseen("Check on Topgrade", self._quiet.title.text())
+            self._request_attention()
+
+    def _snooze_quiet(self, seconds: int) -> None:
+        if self._quiet.isHidden():
+            return
+        self._remind_at = time.monotonic() + seconds if seconds else float("inf")
+        self._quiet.hide()
+        self._refresh_subtitle()
+
+    def _interrupt_probe(self) -> None:
+        session, pid = self._session, self._probe_pid
+        if session is None or pid is None or self._quiet.isHidden():
+            return
+        answer = QMessageBox.question(
+            self, "Interrupt Antigravity’s version check?",
+            "This may close the Antigravity window opened by the check. "
+            "Topgrade may mark this step as failed. If it asks to retry, "
+            "choose Skip step to continue the update.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if (
+            answer != QMessageBox.StandardButton.Yes or self._quiet.isHidden()
+            or self._session is not session or self._probe_pid != pid
+            or not self.is_active or self._blocked or self._cancelling
+        ):
+            return
+        if session.version_probe(interrupt_pid=pid) is None:
+            self._quiet.detail.setText("Could not verify the same check. Nothing was interrupted.")
+        else:
+            self._quiet.detail.setText("Interrupt sent. Choose Skip step if asked to retry.")
+        self._quiet.interrupt.setEnabled(False)
+
+    def _record_output(self) -> None:
+        self._last_output = time.monotonic()
+        self._remind_at = 0.0
+        self._probe_pid = None
+        if not self._quiet.isHidden():
+            self._quiet.hide()
+
+    def _flush_output(self) -> None:
+        self._flush_timer.stop()
+        if self._output.pending:
+            self._term.write(self._output.flush())
 
     def _update_elapsed(self) -> None:
         if self._started_at is not None:
@@ -782,7 +861,7 @@ class RunWindow(QMainWindow):
                     usual = _duration_label(expected)
                     detail += f" · usually {usual}, now {_duration_label(elapsed)}"
             silent = int(time.monotonic() - self._last_output)
-            if silent >= SILENCE_HINT_S:
+            if silent >= SILENCE_HINT_S and self._quiet.isHidden():
                 detail += f" · no output for {_format_elapsed(silent)}"
         if remaining > 0:
             estimate = f"about {_duration_label(max(1, remaining), approximate=True)} left"
@@ -836,7 +915,13 @@ class RunWindow(QMainWindow):
         if self._quitting:
             return
         if isinstance(event, OutputChunk):
-            self._term.write(event.text)
+            if event.text:
+                self._record_output()
+                text = self._output.feed(event.text)
+                if text:
+                    self._term.write(text)
+                if self._output.pending:
+                    self._flush_timer.start(150)
         elif isinstance(event, StepEvent):
             self._apply_step(event)
         elif isinstance(event, (RetryPrompt, PromptRequest)):
@@ -866,8 +951,7 @@ class RunWindow(QMainWindow):
     def _apply_step(self, event: StepEvent) -> None:
         if self._returncode is not None:
             return
-        # Parsed lines, rather than terminal redraws, indicate progress.
-        self._last_output = time.monotonic()
+        self._record_output()
         self._track_percentage(event)
         prior = self._steps.get(event.name)
         if prior is None:
@@ -1032,6 +1116,10 @@ class RunWindow(QMainWindow):
                 "Topgrade is waiting for you",
                 f"{self._prompt_label.text()}. The update continues once it is closed.",
             )
+        self._request_attention()
+        self.focus_pending_input()
+
+    def _request_attention(self) -> None:
         # No focus grab. The notification and the taskbar's attention mark say
         # that the window is waiting; the user comes to it when they are ready.
         if self.isHidden() or self.isMinimized():
@@ -1042,9 +1130,9 @@ class RunWindow(QMainWindow):
                 self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, False)
         if not self.isActiveWindow():
             QApplication.alert(self)  # until the window is activated
-        self.focus_pending_input()
 
     def _render_decision(self) -> None:
+        self._record_output()
         decision = self._decision
         if decision is not None:
             self._render_prompt_controls(decision)
@@ -1374,6 +1462,8 @@ class RunWindow(QMainWindow):
             return
         self._timer.stop()
         self._spin_timer.stop()
+        self._flush_output()
+        self._quiet.hide()
         self._update_elapsed()
         self._returncode = event.returncode
         self._task_progress.update(None)
