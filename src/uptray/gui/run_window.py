@@ -161,7 +161,8 @@ _STEP_STATUS: dict[str, tuple[str, str]] = {
     "succeeded": ("done", "Done"),
     "failed": ("failed", "Failed"),
     "skipped": ("skipped", "Skipped"),
-    "ended": ("skipped", "Ended"),
+    # Topgrade moved on without saying how this step went: the word the run history uses.
+    "ended": ("unconfirmed", "Unconfirmed"),
 }
 
 
@@ -864,8 +865,10 @@ class RunWindow(QMainWindow):
             text = f"Started {event.name}"
         elif event.status == "succeeded":
             text = f"{event.name} completed"
-        elif event.status in {"skipped", "ended"}:
-            text = f"{event.name} {event.status}"
+        elif event.status == "skipped":
+            text = f"{event.name} skipped"
+        elif event.status == "ended":
+            text = f"{event.name} ended (unconfirmed)"
         elif event.status == "failed":
             text = f"{event.name} failed" + (f": {event.reason}" if event.reason else "")
         else:
@@ -1230,9 +1233,7 @@ class RunWindow(QMainWindow):
         self._btn_cancel.hide()
         self._btn_close.setEnabled(True)
         self._btn_close.setDefault(False)
-        self._btn_close.setProperty("class", None)
-        self._btn_close.style().unpolish(self._btn_close)
-        self._btn_close.style().polish(self._btn_close)
+        set_plain(self._btn_close)
 
     def _show_run_warning(self, message: str) -> None:
         if message not in self._run_warnings:
@@ -1334,8 +1335,9 @@ class RunWindow(QMainWindow):
             if self._steps[name].status in {"pending", "running"}:
                 item = self._step_items.get(name)
                 if item is not None:
-                    item.setText(f"{name}\nEnded")
-                    item.setIcon(status_pixmap("skipped", ICON_SM))
+                    icon_kind, word = _STEP_STATUS["ended"]
+                    item.setText(f"{name}\n{word}")
+                    item.setIcon(status_pixmap(icon_kind, ICON_SM))
             else:
                 self._update_step_item(name)
 

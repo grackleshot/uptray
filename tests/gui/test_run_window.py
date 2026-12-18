@@ -1068,7 +1068,7 @@ def test_same_scope_estimate_and_slow_hint(qapp, qtbot, tmp_path: Path) -> None:
         assert "usually 20s, now " in window._subtitle_label.text()
         assert "about 1 min left" in window.monitor_status
         window._on_session_event(StepEvent("Slow", "ended", duration_s=45))
-        assert window._step_items["Slow"].text() == "Slow\nEnded · 45s"
+        assert window._step_items["Slow"].text() == "Slow\nUnconfirmed · 45s"
         window._on_session_event(StepEvent("Firmware", "skipped", duration_s=0.0))
         assert window._step_items["Firmware"].text() == "Firmware\nSkipped"  # "0s" is noise
     finally:
@@ -1263,5 +1263,36 @@ def test_the_borderless_views_draw_their_own_focus_ring(qapp, qtbot, tmp_path) -
             # A running step's spinner is accent too; a 2px ring adds far more than that.
             ring = view.width() + view.height()
             assert _accent_pixels(view, accent) > before + ring, view
+    finally:
+        window.shutdown()
+
+
+def test_a_step_topgrade_moved_on_from_is_unconfirmed(qapp, qtbot, tmp_path) -> None:
+    """"Done" would claim an outcome Topgrade never gave; the run history says Unconfirmed."""
+    from PySide6.QtGui import QImage
+
+    from uptray.core.topgrade_session import SessionFinished, StepEvent
+    from uptray.gui.icons import status_pixmap
+
+    def mark(name: str) -> QImage:
+        return window._step_items[name].icon().pixmap(16, 16).toImage()
+
+    window = _running_window(qtbot, tmp_path)
+    try:
+        window._on_session_event(StepEvent("Second", "running"))
+        window._on_session_event(StepEvent("Slow", "ended"))
+
+        assert window._step_items["Slow"].text() == "Slow\nUnconfirmed"
+        assert mark("Slow") == status_pixmap("unconfirmed", 16).toImage()
+        assert mark("Slow") != status_pixmap("skipped", 16).toImage()
+        assert mark("Slow") != status_pixmap("done", 16).toImage()
+        lines = [line for _, _, line in window._activity_lines]
+        assert lines[-1] == "Slow ended (unconfirmed)"
+
+        # A step still open when the run ends gets the same word, not a stale "Running…".
+        window._finish(SessionFinished(returncode=0, log_path=tmp_path / "run.log"))
+
+        assert window._step_items["Second"].text() == "Second\nUnconfirmed"
+        assert mark("Second") == status_pixmap("unconfirmed", 16).toImage()
     finally:
         window.shutdown()

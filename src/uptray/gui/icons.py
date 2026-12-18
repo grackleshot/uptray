@@ -75,6 +75,7 @@ _STATUS_KINDS: dict[str, tuple[str, str]] = {
     "done": ("success", "check"),
     "failed": ("danger", "cross"),
     "skipped": ("muted", "dash"),
+    "unconfirmed": ("muted", "question"),
     "warning": ("warning", "triangle"),
 }
 
@@ -173,7 +174,10 @@ class IconCache:
 
 
 def status_pixmap(kind: str, size: int = ICON_SM) -> QPixmap:
-    """Return a small status icon (pending/running/done/failed/skipped/warning)."""
+    """Return a small status icon.
+
+    Kinds: pending, running, done, failed, skipped, unconfirmed, warning.
+    """
     tokens = colors()
     color, glyph = _STATUS_KINDS.get(kind, ("muted", "ring"))
     return _make_icon(tokens[color], glyph=glyph).pixmap(size)
@@ -259,6 +263,8 @@ def _draw_icon(disc: QColor, ink: QColor, glyph: str, numeral: str, size: int) -
         _draw_ring_glyph(p, cx, cy, ink)
     elif glyph == "dash":
         _draw_dash_glyph(p, cx, cy, ink)
+    elif glyph == "question":
+        _draw_question_glyph(p, cx, cy, ink)
     elif glyph == "triangle":
         _draw_triangle_glyph(p, cx, cy, disc, ink)
     elif glyph == "arrow":
@@ -364,6 +370,18 @@ def _draw_dash_glyph(p: QPainter, cx: float, cy: float, ink: QColor) -> None:
     """Draw a horizontal dash for the skipped state."""
     p.setPen(_pen(ink, 6))
     p.drawLine(QPointF(cx - 11, cy), QPointF(cx + 11, cy))
+
+
+def _draw_question_glyph(p: QPainter, cx: float, cy: float, ink: QColor) -> None:
+    """Draw a question mark for a step whose outcome the run never confirmed."""
+    p.setPen(_pen(ink, 6))
+    p.setBrush(Qt.BrushStyle.NoBrush)
+    # The hook runs from the left, over the top, to the bottom of its own circle.
+    p.drawArc(QRectF(cx - 8, cy - 17, 16, 16), 200 * 16, -290 * 16)
+    p.drawLine(QPointF(cx, cy - 1), QPointF(cx, cy + 3))
+    p.setPen(Qt.PenStyle.NoPen)
+    p.setBrush(ink)
+    p.drawEllipse(QPointF(cx, cy + 12), 3.5, 3.5)
 
 
 def _draw_triangle_glyph(

@@ -125,7 +125,15 @@ def test_every_mark_stands_out_from_its_disc(qapp) -> None:  # noqa: ANN001
 def test_status_icons_stand_out_from_their_disc(qapp) -> None:  # noqa: ANN001
     for dark in (False, True):
         with _theme(qapp, dark):
-            for kind in ("pending", "running", "done", "failed", "skipped", "warning"):
+            for kind in (
+                "pending",
+                "running",
+                "done",
+                "failed",
+                "skipped",
+                "unconfirmed",
+                "warning",
+            ):
                 icon = status_pixmap(kind, 16)
                 image = icon.toImage()
                 disc = QColor(image.pixelColor(2, 8))
@@ -147,3 +155,10 @@ def test_icon_cache_follows_a_theme_switch(qapp) -> None:  # noqa: ANN001
     assert light != dark
     with _theme(qapp, False):
         assert cache.uptodate().pixmap(64, 64).toImage() == light
+
+
+def test_unconfirmed_is_not_drawn_like_skipped(qapp) -> None:  # noqa: ANN001
+    """A step with no outcome is not a step that was left out."""
+    unconfirmed = status_pixmap("unconfirmed", 16).toImage()
+    assert unconfirmed != status_pixmap("skipped", 16).toImage()
+    assert unconfirmed != status_pixmap("pending", 16).toImage()
