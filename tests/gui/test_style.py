@@ -8,7 +8,8 @@ import pytest
 
 pytest.importorskip("PySide6")
 
-from PySide6.QtGui import QColor  # noqa: E402
+from PySide6.QtCore import QRect  # noqa: E402
+from PySide6.QtGui import QColor, QImage  # noqa: E402
 
 from uptray.gui.icons import contrast  # noqa: E402
 from uptray.gui.style import (  # noqa: E402
@@ -32,7 +33,9 @@ def _rule(qss: str, selector: str) -> dict[str, str]:
     """Declarations of one stylesheet rule, keyed by property."""
     match = re.search(re.escape(selector) + r"\s*\{([^}]*)\}", qss)
     assert match is not None, selector
-    pairs = [part.split(":", 1) for part in match.group(1).split(";") if ":" in part]
+    # A comment may sit inside the braces; without a strip it swallows the next declaration.
+    body = re.sub(r"/\*.*?\*/", "", match.group(1), flags=re.DOTALL)
+    pairs = [part.split(":", 1) for part in body.split(";") if ":" in part]
     return {key.strip(): value.strip() for key, value in pairs}
 
 
@@ -131,3 +134,93 @@ def test_no_window_sets_its_own_font_offsets_any_more() -> None:
     ]
 
     assert leftovers == []
+
+
+def test_every_control_that_takes_focus_has_a_focus_rule() -> None:
+    """Only buttons and inputs had one; lists, checkboxes and tabs fell back to Fusion."""
+    for tokens in THEMES.values():
+        qss = _build_qss(tokens)
+        ring = "2px solid " + tokens["accent"]
+        for selector in (
+            "QPushButton:focus",
+            "QTabBar::tab:focus",
+            "QTreeWidget:focus, QListWidget:focus",
+            "QTextEdit:focus, QPlainTextEdit:focus",
+        ):
+            assert _rule(qss, selector)["border"] == ring, selector
+        assert _rule(qss, "QCheckBox:focus, QRadioButton:focus")["outline"] == ring
+
+
+def _accent_pixels(image: QImage, accent: QColor, area: QRect) -> int:
+    """Exact-colour accent pixels inside *area*: a solid 2px ring has hundreds."""
+    wanted = accent.name()
+    return sum(
+        image.pixelColor(x, y).name() == wanted
+        for x in range(area.left(), area.right() + 1)
+        for y in range(area.top(), area.bottom() + 1)
+    )
+
+
+@pytest.mark.parametrize(
+    "control",
+    ["checkbox", "tabs", "list", "text"],
+)
+def test_focus_shows_in_the_accent_colour(qapp, qtbot, control: str) -> None:  # noqa: ANN001
+    """Two of the same control: only the one holding focus may show the accent.
+
+    Rules are checked by pixels, not by parsing: a rule can be outranked by a later
+    one with equal specificity, as the tab ring was, or draw nothing at all.
+    """
+    from PySide6.QtWidgets import (
+        QCheckBox,
+        QHBoxLayout,
+        QLabel,
+        QListWidget,
+        QPlainTextEdit,
+        QTabWidget,
+        QWidget,
+    )
+
+    from uptray.gui.style import apply_theme, colors
+
+    def make() -> QWidget:
+        if control == "checkbox":
+            return QCheckBox("Enable desktop notifications")
+        if control == "tabs":
+            tabs = QTabWidget()
+            tabs.addTab(QLabel("page one"), "Checking")
+            return tabs
+        if control == "list":
+            listing = QListWidget()
+            listing.addItems(["System update", "Firmware"])
+            listing.setFixedHeight(80)
+            return listing
+        edit = QPlainTextEdit("0:00  Started Flatpak")
+        edit.setReadOnly(True)
+        edit.setFixedHeight(70)
+        return edit
+
+    accent = QColor(colors()["accent"])
+    row = QWidget()
+    apply_theme(row)
+    layout = QHBoxLayout(row)
+    plain, focused = make(), make()
+    layout.addWidget(plain)
+    layout.addWidget(focused)
+    qtbot.addWidget(row)
+    row.show()
+    qtbot.waitExposed(row)
+
+    def ring_pixels(widget: QWidget) -> int:
+        return _accent_pixels(widget.grab().toImage(), accent, widget.rect())
+
+    def holds_focus() -> bool:
+        # A tab widget keeps keyboard focus on its tab bar.
+        holder = qapp.focusWidget()
+        return holder is not None and focused.isAncestorOf(holder)
+
+    focused.setFocus()
+    qtbot.waitUntil(holds_focus)
+
+    qtbot.waitUntil(lambda: ring_pixels(focused) > 20)
+    assert ring_pixels(plain) == 0

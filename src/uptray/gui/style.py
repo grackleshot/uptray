@@ -178,6 +178,11 @@ def _build_qss(tokens: Mapping[str, str]) -> str:
         color: {t['text']};
         border-color: {t['control_border']};
     }}
+    /* Last, so the ring outranks the selected tab's border; padding shrinks by the extra pixel. */
+    QTabBar::tab:focus {{
+        border: 2px solid {t['accent']};
+        padding: 5px 11px;
+    }}
     QPushButton {{
         background: {t['card']};
         color: {t['text']};
@@ -258,6 +263,10 @@ def _build_qss(tokens: Mapping[str, str]) -> str:
     QLineEdit:disabled, QComboBox:disabled, QSpinBox:disabled {{
         color: {t['muted']};
     }}
+    QTextEdit:focus, QPlainTextEdit:focus {{
+        border: 2px solid {t['accent']};
+        padding: 4px 7px;
+    }}
     QComboBox::drop-down {{
         border: none;
         width: 22px;
@@ -280,6 +289,10 @@ def _build_qss(tokens: Mapping[str, str]) -> str:
         border: 1px solid {t['control_border']};
         border-radius: 8px;
         padding: 4px;
+    }}
+    QTreeWidget:focus, QListWidget:focus {{
+        border: 2px solid {t['accent']};
+        padding: 3px;
     }}
     QTreeWidget::item, QListWidget::item {{
         padding: 4px 2px;
@@ -388,6 +401,10 @@ def _build_qss(tokens: Mapping[str, str]) -> str:
     QCheckBox {{
         color: {t['text']};
         spacing: 8px;
+    }}
+    QCheckBox:focus, QRadioButton:focus {{
+        outline: 2px solid {t['accent']};
+        outline-offset: 2px;
     }}
     QCheckBox:disabled {{
         color: {t['muted']};

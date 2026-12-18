@@ -446,8 +446,10 @@ class RunWindow(QMainWindow):
         self._step_list.setWordWrap(True)
         self._step_list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self._step_list.setStyleSheet(
-            "QListWidget { background: transparent; border: none; padding: 0; }"
-            "QListWidget::item { padding: 5px 3px; border-radius: 4px; }"
+            # The transparent border holds the ring's room; the items give it back.
+            f"QListWidget {{ background: transparent; border: 2px solid transparent; padding: 0; }}"
+            f"QListWidget:focus {{ border-color: {tokens['accent']}; }}"
+            "QListWidget::item { padding: 3px 1px; border-radius: 4px; }"
         )
         steps_layout.addWidget(self._step_list)
         body.addWidget(self._steps_panel)

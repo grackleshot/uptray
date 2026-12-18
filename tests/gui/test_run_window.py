@@ -8,10 +8,12 @@ import pytest
 
 pytest.importorskip("PySide6")
 
+from PySide6.QtGui import QColor  # noqa: E402
 from PySide6.QtWidgets import QWidget  # noqa: E402
 
 from uptray.core.models import Config  # noqa: E402
 from uptray.gui.run_window import RunWindow  # noqa: E402
+from uptray.gui.style import colors  # noqa: E402
 
 
 def _command(tmp_path: Path, body: str, *, name: str = "fixture.sh") -> list[str]:
@@ -1032,6 +1034,7 @@ def test_checked_toggle_is_a_quiet_on_state_not_the_primary_fill(qapp, qtbot, tm
         command=_fake_command(tmp_path),
         runs_dir=tmp_path / "runs",
     )
+    window.resize(1000, 700)  # wide enough for the steps list, whatever an earlier test saved
     window.show()
     qtbot.waitUntil(lambda: window._returncode is not None, timeout=5000)
     assert window._btn_steps.isChecked()
@@ -1224,5 +1227,41 @@ def test_a_prompt_on_a_visible_window_neither_raises_nor_activates_it(
 
         assert grabs == []
         assert window.focusWidget() is window._btn_prompt_no
+    finally:
+        window.shutdown()
+
+
+def _accent_pixels(widget: QWidget, accent: QColor) -> int:
+    """Pixels of *widget* that are exactly the accent colour."""
+    image = widget.grab().toImage()
+    wanted = accent.name()
+    return sum(
+        image.pixelColor(x, y).name() == wanted
+        for x in range(image.width())
+        for y in range(image.height())
+    )
+
+
+def test_the_borderless_views_draw_their_own_focus_ring(qapp, qtbot, tmp_path) -> None:
+    """Their local sheets drop the shared border, so each carries its own focus rule.
+
+    Checked by pixels: an ``outline`` rule looked right in the sheet and painted
+    a quarter of a ring on the steps list and nothing at all on the activity view.
+    """
+    window = _running_window(qtbot, tmp_path)
+    try:
+        accent = QColor(colors()["accent"])
+        for view in (window._step_list, window._activity):
+            assert view.width() > 20, view
+            window.setFocus()
+            qtbot.waitUntil(lambda view=view: not view.hasFocus())
+            before = _accent_pixels(view, accent)
+
+            view.setFocus()
+            qtbot.waitUntil(view.hasFocus)
+
+            # A running step's spinner is accent too; a 2px ring adds far more than that.
+            ring = view.width() + view.height()
+            assert _accent_pixels(view, accent) > before + ring, view
     finally:
         window.shutdown()

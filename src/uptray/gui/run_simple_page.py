@@ -34,7 +34,12 @@ def build_simple_page(win: RunWindow, tokens: dict[str, str]) -> QFrame:
     win._activity.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
     win._activity.setWordWrapMode(QTextOption.WrapMode.WrapAtWordBoundaryOrAnywhere)
     win._activity.setStyleSheet(
-        f"background: transparent; color: {tokens['text']}; border: none; padding: 0;"
+        # Rules, not bare declarations: a sheet that starts with declarations cannot
+        # also hold the focus rule. The transparent border holds the ring's room; the
+        # document keeps its default margin, which absorbs lines Qt breaks past the width.
+        f"QPlainTextEdit {{ background: transparent; color: {tokens['text']};"
+        " border: 2px solid transparent; padding: 0; }"
+        f"QPlainTextEdit:focus {{ border-color: {tokens['accent']}; }}"
     )
     win._activity.setMinimumHeight(58)
     layout.addWidget(win._activity, 1)

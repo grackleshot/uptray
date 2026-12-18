@@ -211,6 +211,10 @@ attempted, including those with zero updates. Checker errors appear under
 | Ctrl+F | Updates dialog | Focus the package filter |
 | Ctrl+F | Run logs | Find in the log; Enter jumps to the next match |
 
+Tab moves through every control, and the one holding keyboard focus always shows
+a 2px accent ring: buttons, fields, tabs, lists, checkboxes and the run window's
+steps and activity views.
+
 ### Configuration
 
 Create `~/.config/uptray/config.toml`:
