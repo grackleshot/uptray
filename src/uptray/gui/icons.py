@@ -72,6 +72,7 @@ _TRAY_GLYPHS: dict[str, str] = {
 _STATUS_KINDS: dict[str, tuple[str, str]] = {
     "pending": ("muted", "ring"),
     "running": ("accent", "clock"),
+    "completed": ("muted", "ellipsis"),
     "done": ("success", "check"),
     "failed": ("danger", "cross"),
     "skipped": ("muted", "dash"),
@@ -176,7 +177,7 @@ class IconCache:
 def status_pixmap(kind: str, size: int = ICON_SM) -> QPixmap:
     """Return a small status icon.
 
-    Kinds: pending, running, done, failed, skipped, unconfirmed, warning.
+    Kinds: pending, running, completed, done, failed, skipped, unconfirmed, warning.
     """
     tokens = colors()
     color, glyph = _STATUS_KINDS.get(kind, ("muted", "ring"))
@@ -261,6 +262,9 @@ def _draw_icon(disc: QColor, ink: QColor, glyph: str, numeral: str, size: int) -
         _draw_clock_glyph(p, cx, cy, ink)
     elif glyph == "ring":
         _draw_ring_glyph(p, cx, cy, ink)
+    elif glyph == "ellipsis":
+        for offset in (-12, 0, 12):
+            p.drawEllipse(QPointF(cx + offset, cy), 4, 4)
     elif glyph == "dash":
         _draw_dash_glyph(p, cx, cy, ink)
     elif glyph == "question":

@@ -164,11 +164,10 @@ def _key_label(question: str, key: str) -> str:
 _STEP_STATUS: dict[str, tuple[str, str]] = {
     "pending": ("pending", "Waiting"),
     "running": ("running", "Running…"),
-    "succeeded": ("done", "Done"),
+    "ended": ("completed", "Completed"),
+    "succeeded": ("done", "Succeeded"),
     "failed": ("failed", "Failed"),
     "skipped": ("skipped", "Skipped"),
-    # Topgrade moved on without saying how this step went: the word the run history uses.
-    "ended": ("unconfirmed", "Unconfirmed"),
 }
 
 
@@ -815,20 +814,20 @@ class RunWindow(QMainWindow):
             self.monitor_status_changed.emit(compact)
 
     def _step_counts(self) -> str:
-        """Say how many steps finished and how many are running, as "2 done · 1 running".
+        """Count finished steps even while Topgrade still owes us their results.
 
         There is no known total, so the counts are what can honestly be said.
         While the first step is the whole story, the subtitle says less.
         """
         states = [event.status for event in self._steps.values()]
-        done = states.count("ended") + states.count("succeeded")
+        completed = states.count("ended") + states.count("succeeded")
         running = states.count("running")
         failed = states.count("failed")
-        if not (done or failed) and running == 1:
+        if not (completed or failed) and running == 1:
             return ""
         parts = []
-        if done:
-            parts.append(f"{done} done")
+        if completed:
+            parts.append(f"{completed} completed")
         parts.append(f"{running} running" if running else "none running")
         if failed:
             parts.append(f"{failed} failed")
@@ -978,12 +977,12 @@ class RunWindow(QMainWindow):
             and (not event.latest_line or _STEP_SEPARATOR.match(event.latest_line))
         ):
             text = f"Started {event.name}"
-        elif event.status == "succeeded":
+        elif event.status == "ended":
             text = f"{event.name} completed"
+        elif event.status == "succeeded":
+            text = f"{event.name} succeeded"
         elif event.status == "skipped":
             text = f"{event.name} skipped"
-        elif event.status == "ended":
-            text = f"{event.name} ended (unconfirmed)"
         elif event.status == "failed":
             text = f"{event.name} failed" + (f": {event.reason}" if event.reason else "")
         else:
@@ -1045,7 +1044,9 @@ class RunWindow(QMainWindow):
             return
         icon_kind, word = _STEP_STATUS.get(step.status, ("pending", "…"))
         decision = self._decision
-        if (
+        if self._returncode is not None and step.status in ("pending", "running", "ended"):
+            icon_kind, word = "unconfirmed", "Unconfirmed"
+        elif (
             isinstance(decision, RetryPrompt)
             and decision.step_name == name
             or isinstance(decision, PromptRequest)
@@ -1067,7 +1068,12 @@ class RunWindow(QMainWindow):
             word += f" · {_duration_label(step.duration_s)}"
         item.setText(f"{name}\n{word}")
         item.setIcon(status_pixmap(icon_kind, ICON_SM))
-        item.setToolTip(f"{name} · {word}\n{step.reason or step.latest_line}".strip())
+        detail = step.reason or step.latest_line
+        if icon_kind == "completed":
+            detail = "Waiting for Topgrade to report the result."
+        elif icon_kind == "unconfirmed":
+            detail = "The run ended without a result for this step."
+        item.setToolTip(f"{name} · {word}\n{detail}".strip())
 
     def _handle_pty_prompt(self, event: PromptRequest | RetryPrompt) -> None:
         if isinstance(event, RetryPrompt) and event.step_name is None:
@@ -1475,7 +1481,8 @@ class RunWindow(QMainWindow):
         self._prompt_in_terminal = False
         self._prompt_bar.hide()
         self._prompt_input.clear()
-        self._sweep_open_steps()
+        for name in self._step_order:
+            self._update_step_item(name)
         self._set_stopped_controls()
         prune_runs(self._runs_dir)
         if event.transcript_incomplete and not self._transcript_incomplete:
@@ -1545,18 +1552,6 @@ class RunWindow(QMainWindow):
     def _run_for_real(self) -> None:
         if self._on_run_for_real is not None:
             self._on_run_for_real()
-
-    def _sweep_open_steps(self) -> None:
-        """Clear incomplete step statuses while preserving confirmed outcomes."""
-        for name in self._step_order:
-            if self._steps[name].status in {"pending", "running"}:
-                item = self._step_items.get(name)
-                if item is not None:
-                    icon_kind, word = _STEP_STATUS["ended"]
-                    item.setText(f"{name}\n{word}")
-                    item.setIcon(status_pixmap(icon_kind, ICON_SM))
-            else:
-                self._update_step_item(name)
 
     def _review_log(self) -> None:
         ReviewLogDialog(current=self._log_path, runs_dir=self._runs_dir, parent=self).exec()

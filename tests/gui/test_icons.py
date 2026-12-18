@@ -128,6 +128,7 @@ def test_status_icons_stand_out_from_their_disc(qapp) -> None:  # noqa: ANN001
             for kind in (
                 "pending",
                 "running",
+                "completed",
                 "done",
                 "failed",
                 "skipped",

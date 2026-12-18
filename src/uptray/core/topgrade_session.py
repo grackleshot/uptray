@@ -86,6 +86,16 @@ _SEPARATOR_PLAIN_RE = re.compile(rf"――\s+{_STEP_NAME}\s+――\s*$")
 _RESULT_RE = re.compile(
     r"^(?P<name>.+?):\s+(?P<status>OK|FAILED|IGNORED|SKIPPED)(?::\s*(?P<reason>.*))?$"
 )
+# Topgrade 18 uses these shorter names in progress messages and the summary.
+# Keep the visible heading as the key for the row, failures and elapsed time.
+_STEP_HEADINGS = {
+    "config-update": "Configuration update",
+    "Firmware": "Firmware upgrades",
+    "nix": "Nix",
+    "nix upgrade-nix": "Nix (self-upgrade)",
+    "cargo": "Cargo",
+    "npm": "Node Package Manager",
+}
 _FAILURE_RE = re.compile(r"^(?P<name>.+?) failed:\s*(?P<reason>.*)$")
 _MAX_REASON_LENGTH = 8192
 _RETRY_RE = re.compile(re.escape(RETRY_PROMPT))
@@ -420,7 +430,7 @@ def _pending_step(buffer: str) -> str | None:
     prefix = "Running step "
     name = message.removeprefix(prefix).strip()
     if message.startswith(prefix) and name and name.isprintable() and name != "Summary":
-        return name
+        return _STEP_HEADINGS.get(name, name)
     return None
 
 
@@ -612,6 +622,10 @@ def _parse_line(state: _ParserState, raw_line: str) -> list[SessionEvent]:
 
 def _parse_result(state: _ParserState, result: re.Match[str], line: str) -> StepEvent:
     name = result.group("name").strip()
+    if state.in_summary and name not in state.steps:
+        heading = _STEP_HEADINGS.get(name)
+        if heading is not None and heading in state.steps:
+            name = heading
     status_token = result.group("status")
     reason = (result.group("reason") or "").strip()
     status: StepStatus
