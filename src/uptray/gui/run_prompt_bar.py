@@ -87,6 +87,13 @@ def build_prompt_bar(win: RunWindow, tokens: dict[str, str]) -> QFrame:
     menu.addAction("Quit Topgrade", lambda: win._answer_retry("q"))
     win._btn_retry_more.setMenu(menu)
 
+    # A page viewer is no question: one button goes to read it, one closes it.
+    win._btn_pager_read = QPushButton("Read in terminal")
+    win._btn_pager_close = QPushButton("Close and continue")
+    win._btn_pager_read.clicked.connect(win._read_pager_in_terminal)
+    win._btn_pager_close.clicked.connect(win._close_pager)
+    set_primary(win._btn_pager_close)
+
     for button in (
         win._btn_prompt_yes,
         win._btn_prompt_no,
@@ -97,6 +104,8 @@ def build_prompt_bar(win: RunWindow, tokens: dict[str, str]) -> QFrame:
         win._btn_retry,
         win._btn_skip,
         win._btn_retry_more,
+        win._btn_pager_read,
+        win._btn_pager_close,
     ):
         actions.addWidget(button)
     actions.addStretch()

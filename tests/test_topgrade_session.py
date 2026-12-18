@@ -6,6 +6,7 @@ import codecs
 import os
 import pty
 import re
+import shutil
 import socket
 import threading
 import time
@@ -20,10 +21,13 @@ from uptray.core.topgrade_session import (
     AskpassExpired,
     AskpassRequest,
     OutputChunk,
+    PagerClosed,
+    PagerOpened,
     PromptCleared,
     PromptRequest,
     RetryPrompt,
     SessionFinished,
+    SettingsIgnored,
     StepEvent,
     TopgradeSession,
     TranscriptWarning,
@@ -31,6 +35,7 @@ from uptray.core.topgrade_session import (
     _yes_no_prompt,
     build_diagnose_prompt,
     list_run_logs,
+    pager_among_descendants,
     parse_idle,
     parse_topgrade_chunk,
     strip_ansi,
@@ -926,3 +931,140 @@ def test_legacy_askpass_files_for_dead_pids_are_removed(
         assert live.is_file()
     finally:
         topgrade_session._private_dir.cache_clear()
+
+
+def test_pager_among_descendants_follows_the_children_files(tmp_path: Path) -> None:
+    """The kernel lists each thread's children; the walk reads those and the names."""
+    proc = tmp_path / "proc"
+
+    def process(pid: int, name: str, *children_by_thread: str) -> None:
+        threads = proc / str(pid) / "task"
+        threads.mkdir(parents=True)
+        (proc / str(pid) / "comm").write_text(name + "\n", encoding="utf-8")
+        for index, children in enumerate(children_by_thread):
+            thread = threads / str(pid + index * 100)
+            thread.mkdir()
+            (thread / "children").write_text(children, encoding="utf-8")
+
+    process(10, "topgrade", "11")
+    process(11, "paru", "12", "13 14")  # a second thread's children count too
+    process(12, "sleep")
+    process(13, "sudo", "15")
+    process(14, "less")
+    process(15, "pacman", "10")  # a listing that points back at the root is no loop
+
+    assert pager_among_descendants(10, proc=str(proc)) == "less"
+    (proc / "14" / "comm").write_text("bat\n", encoding="utf-8")
+    assert pager_among_descendants(10, proc=str(proc)) == "bat"
+    # An editor is not claimed to take q; nothing is said about it.
+    (proc / "14" / "comm").write_text("vim\n", encoding="utf-8")
+    assert pager_among_descendants(10, proc=str(proc)) is None
+    assert pager_among_descendants(99, proc=str(proc)) is None  # the run is over
+
+
+def test_a_page_viewer_is_announced_and_its_closing_reported(tmp_path: Path) -> None:
+    """The real less on the real terminal, closed the way the button closes it."""
+    if shutil.which("less") is None:
+        pytest.skip("less is not installed")
+    script = tmp_path / "paging.sh"
+    script.write_text(
+        "#!/bin/sh\n"
+        "seq 1 200 | less\n"
+        "printf 'AFTER-PAGER\\n'\n",
+        encoding="utf-8",
+    )
+    events: list[object] = []
+    session = TopgradeSession(
+        ["/bin/sh", str(script)],
+        runs_dir=tmp_path / "runs",
+        enable_askpass=False,
+        env={"TERM": "xterm-256color"},
+        on_event=events.append,
+    )
+    session.start()
+    try:
+        deadline = time.monotonic() + 8
+        while time.monotonic() < deadline and not any(
+            isinstance(event, PagerOpened) for event in events
+        ):
+            time.sleep(0.05)
+
+        assert [e.program for e in events if isinstance(e, PagerOpened)] == ["less"]
+
+        session.write("q")
+
+        session.wait(timeout=15)
+    finally:
+        session.close()
+
+    kinds = [
+        type(event)
+        for event in events
+        if isinstance(event, (PagerOpened, PagerClosed, SessionFinished))
+    ]
+    assert kinds == [PagerOpened, PagerClosed, SessionFinished]
+    assert "AFTER-PAGER" in "".join(e.text for e in events if isinstance(e, OutputChunk))
+
+
+def test_a_viewer_that_exits_at_once_is_never_announced(tmp_path: Path) -> None:
+    """One look at a process named like a pager is not a document to read."""
+    brief = tmp_path / "less"  # named like a pager, gone before a second look
+    brief.symlink_to(shutil.which("true") or "/bin/true")
+    script = tmp_path / "brief.sh"
+    script.write_text(f"#!/bin/sh\n{brief}\n", encoding="utf-8")
+    events: list[object] = []
+    session = TopgradeSession(
+        ["/bin/sh", str(script)],
+        runs_dir=tmp_path / "runs",
+        enable_askpass=False,
+        on_event=events.append,
+    )
+    session.start()
+    session.wait(timeout=10)
+    session.close()
+
+    assert not [event for event in events if isinstance(event, (PagerOpened, PagerClosed))]
+
+
+def test_topgrade_saying_it_could_not_read_its_settings_is_an_event() -> None:
+    """Topgrade 18 prints this and then runs on its defaults. It was one terminal line."""
+    state = _ParserState()
+    events = parse_topgrade_chunk(
+        state,
+        "\x1b[31mERROR\x1b[0m Failed to deserialize /home/me/.config/topgrade.toml:"
+        " TOML parse error at line 16, column 1\n"
+        "   |\n"
+        "16 | no_self_update = true\n"
+        "   | ^^^^^^^^^^^^\n"
+        "unknown field `no_self_update`, expected one of `allow_root`, `pre_sudo`\n"
+        "\n── 12:29:27 - System update ──────────\n",
+    )
+
+    assert [event for event in events if isinstance(event, SettingsIgnored)] == [
+        SettingsIgnored(
+            path="/home/me/.config/topgrade.toml", reason="TOML parse error at line 16, column 1"
+        )
+    ]
+    # The run goes on after it, and so does the parsing of the run.
+    assert any(
+        isinstance(event, StepEvent) and event.name == "System update" for event in events
+    )
+    # Said once per file: a transcript read again does not repeat it.
+    again = parse_topgrade_chunk(
+        state,
+        "ERROR Failed to deserialize /home/me/.config/topgrade.toml:"
+        " TOML parse error at line 16, column 1\n",
+    )
+    assert not [event for event in again if isinstance(event, SettingsIgnored)]
+
+
+def test_other_errors_are_not_mistaken_for_a_settings_file() -> None:
+    events = parse_topgrade_chunk(
+        _ParserState(),
+        "ERROR Failed to deserialize the server's response\n"
+        "ERROR /etc/pacman.conf: something else\n"
+        "error: failed to init transaction (unable to lock database)\n",
+    )
+
+    assert not [event for event in events if isinstance(event, SettingsIgnored)]
+
