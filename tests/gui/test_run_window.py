@@ -1034,7 +1034,6 @@ def test_checked_toggle_is_a_quiet_on_state_not_the_primary_fill(qapp, qtbot, tm
         command=_fake_command(tmp_path),
         runs_dir=tmp_path / "runs",
     )
-    window.resize(1000, 700)  # wide enough for the steps list, whatever an earlier test saved
     window.show()
     qtbot.waitUntil(lambda: window._returncode is not None, timeout=5000)
     assert window._btn_steps.isChecked()

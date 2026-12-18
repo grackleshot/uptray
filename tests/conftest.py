@@ -37,6 +37,20 @@ def _isolate_qsettings(tmp_path_factory: pytest.TempPathFactory) -> None:
 
 
 @pytest.fixture(autouse=True)
+def _start_each_test_without_saved_settings() -> None:
+    """Windows remember their geometry in QSettings, and that dir is shared by
+    the whole session. Left alone, one test's window is the next test's starting
+    point, so a failure early in a file changes every later layout."""
+    try:
+        from PySide6.QtCore import QSettings
+    except ImportError:
+        return
+    settings = QSettings("uptray", "uptray")
+    settings.clear()
+    settings.sync()
+
+
+@pytest.fixture(autouse=True)
 def _isolate_xdg_dirs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Never let a test touch the real ~/.config, ~/.local/share or ~/.local/state."""
     for var in ("XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME"):
