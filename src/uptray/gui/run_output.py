@@ -1,8 +1,52 @@
-"""Display-only handling of rustup's fixed-width terminal progress rows."""
+"""Track terminal activity independently of how Verbose renders the output."""
 
 from __future__ import annotations
 
 import re
+
+# npm's Unicode and ASCII progress frames. A read may contain several frames
+# or just a single glyph, with the cursor controls in a separate read.
+SPINNER_FRAMES = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏-\\|/"
+
+
+class OutputActivity:
+    """Recognize visible output across PTY reads without buffering control strings."""
+
+    def __init__(self) -> None:
+        self._state = "text"
+
+    def feed(self, text: str) -> bool:
+        """Count text, including partial lines and percentages, but ignore redraws."""
+        active = False
+        # Consume the whole chunk even after seeing text: the last bytes may
+        # open an escape sequence whose parameters arrive in the next read.
+        for char in text:
+            if char in "\r\n\x18\x1a":
+                self._state = "text"
+            elif char == "\x1b":
+                self._state = "escape"
+            elif self._state == "string":
+                # OSC titles and progress metadata end with BEL or ESC \.
+                if char in "\x07\x9c":
+                    self._state = "text"
+            elif self._state == "escape":
+                if char == "[":
+                    self._state = "csi"
+                elif char in "]PX^_":
+                    self._state = "string"
+                elif not " " <= char <= "/":
+                    self._state = "text"
+            elif self._state == "csi":
+                if "@" <= char <= "~":
+                    self._state = "text"
+            elif char == "\x9b":
+                self._state = "csi"
+            elif char in "\x90\x98\x9d\x9e\x9f":
+                self._state = "string"
+            elif char.isprintable() and char != " " and char not in SPINNER_FRAMES:
+                active = True
+        return active
+
 
 # rustup concatenates 80-column rows and then moves up by the number of
 # wraps it expected. At other widths this overwrites unrelated output.

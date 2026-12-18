@@ -68,7 +68,7 @@ from uptray.gui.diagnose_panel import DiagnosePanel
 from uptray.gui.dialog import ReviewLogDialog
 from uptray.gui.icons import ICON_LG, ICON_SM, spinner_pixmaps, status_pixmap
 from uptray.gui.quiet_run import QuietRunBar
-from uptray.gui.run_output import RunOutput
+from uptray.gui.run_output import SPINNER_FRAMES, OutputActivity, RunOutput
 from uptray.gui.run_prompt_bar import build_prompt_bar
 from uptray.gui.run_simple_page import build_simple_page
 from uptray.gui.style import (
@@ -115,7 +115,7 @@ def _informative(line: str) -> str:
     A bare "43%", a bar of hashes or a step's heading is no news.
     """
     stripped = line.strip()
-    if not stripped or _STEP_SEPARATOR.match(stripped):
+    if not stripped.strip(SPINNER_FRAMES) or _STEP_SEPARATOR.match(stripped):
         return ""
     remainder = _FILLER.sub("", stripped)
     return "" if not remainder or remainder.isdigit() else stripped
@@ -248,6 +248,7 @@ class RunWindow(QMainWindow):
         self._last_output = time.monotonic()
         self._remind_at = 0.0
         self._probe_pid: int | None = None
+        self._output_activity = OutputActivity()
         self._output = RunOutput()
         self._flush_timer = QTimer(self)
         self._flush_timer.setSingleShot(True)
@@ -622,6 +623,7 @@ class RunWindow(QMainWindow):
             command = [topgrade, *self._extra_args]
 
         self._medians = recent_step_medians(self._runs_dir, self._scope)
+        self._output_activity = OutputActivity()
         self._output = RunOutput()
         self._record_output()
         self._started_at = self._last_output
@@ -861,7 +863,7 @@ class RunWindow(QMainWindow):
                     detail += f" · usually {usual}, now {_duration_label(elapsed)}"
             silent = int(time.monotonic() - self._last_output)
             if silent >= SILENCE_HINT_S and self._quiet.isHidden():
-                detail += f" · no output for {_format_elapsed(silent)}"
+                detail += f" · no new output for {_format_elapsed(silent)}"
         if remaining > 0:
             estimate = f"about {_duration_label(max(1, remaining), approximate=True)} left"
             detail += f" · {estimate}"
@@ -915,7 +917,8 @@ class RunWindow(QMainWindow):
             return
         if isinstance(event, OutputChunk):
             if event.text:
-                self._record_output()
+                if self._output_activity.feed(event.text):
+                    self._record_output()
                 text = self._output.feed(event.text)
                 if text:
                     self._term.write(text)
@@ -950,9 +953,12 @@ class RunWindow(QMainWindow):
     def _apply_step(self, event: StepEvent) -> None:
         if self._returncode is not None:
             return
-        self._record_output()
-        self._track_percentage(event)
         prior = self._steps.get(event.name)
+        # A parsed line repeats bytes already checked in OutputChunk. Only a
+        # step transition supplies independent evidence of progress.
+        if prior is None or prior.status != event.status:
+            self._record_output()
+        self._track_percentage(event)
         if prior is None:
             self._step_order.append(event.name)
         self._steps[event.name] = event
