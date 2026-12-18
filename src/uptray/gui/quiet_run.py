@@ -68,7 +68,7 @@ class QuietRunBar(QFrame):
 
     def present(self, step: str, elapsed: str, *, probe: bool) -> None:
         self._step = step
-        self.title.setText(f"{step or 'Topgrade'} · no output for {elapsed}")
+        self.title.setText(f"{step or 'Topgrade'} · no new output for {elapsed}")
         if self.isHidden():
             if probe:
                 self.detail.setText(

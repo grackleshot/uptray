@@ -569,7 +569,7 @@ def test_silent_step_gets_no_output_hint(qapp, qtbot, tmp_path) -> None:  # noqa
     window._last_output -= 200
     window._refresh_subtitle()
 
-    assert "no output for 3:20" in window._subtitle_label.text()
+    assert "no new output for 3:20" in window._subtitle_label.text()
     assert "left" not in window._subtitle_label.text()
     assert "left" not in window.monitor_status
     window.shutdown()
@@ -1047,7 +1047,7 @@ def test_activity_drops_lines_that_only_show_progress(qapp, qtbot, tmp_path) -> 
 
     window = _running_window(qtbot, tmp_path)
     try:
-        for noise in ("43%", "[############] 100%", "────────", ""):
+        for noise in ("43%", "[############] 100%", "────────", "⠋⠙⠹", "-", ""):
             window._on_session_event(StepEvent("Slow", "running", latest_line=noise))
         assert [line for _, _, line in window._activity_lines] == ["Started Slow"]
 
@@ -1539,7 +1539,7 @@ def test_summary_updates_the_original_rows_and_preserves_results_on_exit(
         window.close()
 
 
-def test_quiet_run_alert_uses_raw_output_and_can_snooze(
+def test_quiet_run_alert_uses_partial_output_and_can_snooze(
     qapp, qtbot, tmp_path, sent_messages, monkeypatch,
 ) -> None:
     from PySide6.QtWidgets import QMenu
@@ -1561,7 +1561,7 @@ def test_quiet_run_alert_uses_raw_output_and_can_snooze(
         assert window._quiet.interrupt.isHidden()
         assert "Slow" in window._quiet.title.text()
         assert len(sent_messages) == 1
-        assert "no output" in sent_messages[0][1]
+        assert "no new output" in sent_messages[0][1]
         window._quiet.inspect.click()
         assert window._stack.currentIndex() == 1
         assert window._quiet.isVisible()
@@ -1575,7 +1575,7 @@ def test_quiet_run_alert_uses_raw_output_and_can_snooze(
         window._on_session_event(OutputChunk("partial line without a newline"))
         window._tick()
         assert window._quiet.isHidden()
-        assert "no output" not in window._subtitle_label.text()
+        assert "no new output" not in window._subtitle_label.text()
     finally:
         window.shutdown()
 
@@ -1668,5 +1668,75 @@ def test_quiet_run_rechecks_version_probe_after_confirmation(
         window._quiet.interrupt.click()
         assert calls == [None, None, 42]
         assert not window._quiet.interrupt.isEnabled()
+    finally:
+        window.shutdown()
+
+
+def test_npm_redraws_do_not_delay_or_dismiss_the_quiet_alert(
+    qapp, qtbot, tmp_path, monkeypatch, sent_messages,
+) -> None:
+    from types import SimpleNamespace
+
+    from uptray.core.topgrade_session import OutputChunk, _ParserState, parse_topgrade_chunk
+    from uptray.gui import run_window
+
+    window = _running_window(qtbot, tmp_path)
+    now = window._last_output
+    monkeypatch.setattr(run_window, "time", SimpleNamespace(monotonic=lambda: now))
+    written = []
+    monkeypatch.setattr(window._term, "write", written.append)
+    parser = _ParserState()
+
+    def feed(chunk: str) -> None:
+        window._on_session_event(OutputChunk(chunk))
+        for event in parse_topgrade_chunk(parser, chunk):
+            window._on_session_event(event)
+
+    try:
+        window._set_mode("verbose")
+        feed("── Node Package Manager ──\r\n")
+        written.clear()
+        window.hide()
+        frame = "\x1b[1G\x1b[0K⠋"
+        now += 299
+        feed(frame[:2])
+        feed(frame[2:])
+        window._tick()
+        assert window._quiet.isHidden()
+        assert "no new output for 4:59" in window._subtitle_label.text()
+
+        now += 1
+        feed(frame + "\r\n")  # also produces a parsed StepEvent for the redraw
+        window._tick()
+        assert window._quiet.isVisible()
+        assert "Node Package Manager" in window._quiet.title.text()
+        assert "5:00" in window._quiet.title.text()
+        assert "".join(written) == frame * 2 + "\r\n"
+        feed(frame)
+        assert window._quiet.isVisible()
+        assert len(sent_messages) == 1
+
+        window._snooze_quiet(300)
+        now += 299
+        feed(frame)
+        window._tick()
+        assert window._quiet.isHidden()
+        now += 1
+        window._tick()
+        assert window._quiet.isVisible()
+        feed(frame + "Downloading 53%" + frame)
+        assert window._quiet.isHidden()
+        assert window._last_output == now
+        now += 300
+        window._tick()
+        assert window._quiet.isVisible()
+        window._snooze_quiet(0)
+        now += 600
+        feed(frame)
+        window._tick()
+        assert window._quiet.isHidden()
+        assert window._remind_at == float("inf")
+        feed("npm done")
+        assert window._remind_at == 0
     finally:
         window.shutdown()
