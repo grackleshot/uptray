@@ -1670,3 +1670,95 @@ def test_quiet_run_rechecks_version_probe_after_confirmation(
         assert not window._quiet.interrupt.isEnabled()
     finally:
         window.shutdown()
+def test_failed_run_shows_failure_summary_and_copies_diagnostics(
+    qapp,
+    qtbot,
+    tmp_path,
+    monkeypatch,  # noqa: ANN001
+) -> None:
+    from PySide6.QtWidgets import QApplication
+
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
+    window = RunWindow(
+        Config(run_mode="simple"),
+        command=_fake_command(tmp_path, fail=True),
+        runs_dir=tmp_path / "runs",
+    )
+    window.show()
+    qtbot.waitUntil(lambda: window._returncode is not None, timeout=5000)
+    assert not window._failure_card.isHidden()
+    summary = window._failure_summary.text()
+    assert "Exit code 2" in summary
+    assert "Full update" in summary
+    assert "Failed step(s): Broken" in summary
+    assert "Broken: disk full" in summary
+    assert window._btn_retry_failed.isHidden()  # Broken has no --only equivalent
+
+    window._copy_diagnostics()
+    copied = QApplication.clipboard().text()
+    assert "Scope: Full update" in copied
+    assert "Failed step(s): Broken" in copied
+    assert "Exit code: 2" in copied
+    assert "Duration: " in copied
+    assert "Broken: disk full" in copied
+    assert f"Log: {window._log_path}" in copied
+    window.close()
+
+
+def test_failure_card_falls_back_to_log_tail_without_a_parsed_error(
+    qapp,
+    qtbot,
+    tmp_path,
+    monkeypatch,  # noqa: ANN001
+) -> None:
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
+    script = tmp_path / "raw_fail.sh"
+    script.write_text("#!/bin/sh\nprintf 'unstructured failure tail\\n'\nexit 3\n")
+    window = RunWindow(
+        Config(run_mode="simple"),
+        command=["/bin/sh", str(script)],
+        runs_dir=tmp_path / "runs",
+    )
+    window.show()
+    qtbot.waitUntil(lambda: window._returncode is not None, timeout=5000)
+    assert not window._failure_card.isHidden()
+    assert "unstructured failure tail" in window._failure_summary.text()
+    assert "Failed step(s): unknown" in window._failure_summary.text()
+    window.close()
+
+
+def test_failed_step_retry_runs_only_the_mapped_step(
+    qapp,
+    qtbot,
+    tmp_path,
+    monkeypatch,  # noqa: ANN001
+) -> None:
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
+    script = tmp_path / "system_fail.sh"
+    script.write_text(
+        "#!/bin/sh\n"
+        "printf '\\n── 12:00:00 - System update ──────────\\n'\n"
+        "printf 'System update failed: mirror broken\\n'\n"
+        "exit 2\n",
+        encoding="utf-8",
+    )
+    window = RunWindow(
+        Config(run_mode="simple"),
+        command=["/bin/sh", str(script)],
+        runs_dir=tmp_path / "runs",
+    )
+    window.show()
+    qtbot.waitUntil(lambda: window._returncode is not None, timeout=5000)
+    assert not window._btn_retry_failed.isHidden()
+    assert "mirror broken" in window._failure_summary.text()
+
+    window._btn_retry_failed.click()
+    assert window._extra_args == ["--only", "system"]
+    assert window._scope == "Update system packages (pacman + AUR)"
+    qtbot.waitUntil(lambda: window._returncode is not None, timeout=5000)
+
+    window._try_again()
+    assert window._extra_args == []
+    assert window._scope == "Full update"
+    qtbot.waitUntil(lambda: window._returncode is not None, timeout=5000)
+    window.close()

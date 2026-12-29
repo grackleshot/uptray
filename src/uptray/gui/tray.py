@@ -1043,8 +1043,8 @@ def install_termination_handler(app: QApplication) -> None:
 
     notifier.activated.connect(_drain)
     # Keep the notifier and the write end alive for the life of the app.
-    app._uptray_sigterm_notifier = notifier  # type: ignore[attr-defined]
-    app._uptray_sigterm_write_fd = write_fd  # type: ignore[attr-defined]
+    app._uptray_sigterm_notifier = notifier  # type: ignore[attr-defined]  # noqa: SLF001
+    app._uptray_sigterm_write_fd = write_fd  # type: ignore[attr-defined]  # noqa: SLF001
 
 
 def run_tray(cfg: Config | None = None) -> int:

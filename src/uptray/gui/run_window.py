@@ -47,6 +47,7 @@ from uptray.core.logging import get_logger
 from uptray.core.notifications import send_message
 from uptray.core.run_history import prune_runs
 from uptray.core.run_metadata import describe_run_scope, recent_step_medians
+from uptray.core.topgrade_config import only_step_for_step
 from uptray.core.topgrade_session import (
     AskpassExpired,
     AskpassRequest,
@@ -63,6 +64,7 @@ from uptray.core.topgrade_session import (
     TranscriptWarning,
     build_diagnose_prompt,
     default_runs_dir,
+    strip_ansi,
 )
 from uptray.gui.diagnose_panel import DiagnosePanel
 from uptray.gui.dialog import ReviewLogDialog
@@ -239,7 +241,8 @@ class RunWindow(QMainWindow):
         apply_theme(self)
         self._cfg = cfg
         self._runs_dir = runs_dir if runs_dir is not None else default_runs_dir()
-        self._extra_args = list(extra_args or [])
+        self._base_extra_args = list(extra_args or [])
+        self._extra_args = list(self._base_extra_args)
         self._command_override = command
         self._on_finished = on_finished
         self._on_run_for_real = on_run_for_real
@@ -260,6 +263,9 @@ class RunWindow(QMainWindow):
         self._step_started = 0.0
         self._medians: dict[str, float] = {}
         self._failed_step: str | None = None
+        self._failed_steps: list[str] = []
+        self._failure_excerpt = ""
+        self._retry_step: str | None = None
         self._returncode: int | None = None
         self._log_path: Path | None = None
         self._elapsed = 0
@@ -333,6 +339,9 @@ class RunWindow(QMainWindow):
         )
         self._warning_label.hide()
         layout.addWidget(self._warning_label)
+
+        self._failure_card = self._build_failure_card(tokens)
+        layout.addWidget(self._failure_card)
 
         self._quiet = QuietRunBar(tokens)
         self._quiet.inspect_requested.connect(lambda: self._set_mode("verbose"))
@@ -517,6 +526,7 @@ class RunWindow(QMainWindow):
         scope.setStyleSheet(f"color: {tokens['muted']};")
         scope.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         footer.addWidget(scope, 1)
+        self._scope_label = scope
         self._btn_try_again = QPushButton("Try again")
         set_primary(self._btn_try_again)
         self._btn_try_again.clicked.connect(self._try_again)
@@ -537,6 +547,39 @@ class RunWindow(QMainWindow):
         # While the run is active the window can only be hidden; see closeEvent.
         self._btn_close.setEnabled(False)
         return footer
+
+    def _build_failure_card(self, tokens: dict[str, str]) -> QFrame:
+        card = QFrame()
+        card.setProperty("card", True)
+        card.setStyleSheet(
+            f"QFrame {{ background: {tokens['warning_bg']};"
+            f" border: 1px solid {tokens['warning']}; border-radius: 8px; }}"
+        )
+        layout = QVBoxLayout(card)
+        layout.setContentsMargins(12, 10, 12, 10)
+        layout.setSpacing(6)
+        title = QLabel("Failure summary")
+        title.setFont(role_font(title.font(), "title", bold=True))
+        layout.addWidget(title)
+        self._failure_summary = QLabel()
+        self._failure_summary.setTextFormat(Qt.TextFormat.PlainText)
+        self._failure_summary.setWordWrap(True)
+        self._failure_summary.setTextInteractionFlags(
+            Qt.TextInteractionFlag.TextSelectableByMouse
+        )
+        layout.addWidget(self._failure_summary)
+        actions = QHBoxLayout()
+        actions.setSpacing(8)
+        self._btn_copy_diagnostics = QPushButton("Copy diagnostics")
+        self._btn_copy_diagnostics.clicked.connect(self._copy_diagnostics)
+        actions.addWidget(self._btn_copy_diagnostics)
+        self._btn_retry_failed = QPushButton("Retry failed step only")
+        self._btn_retry_failed.clicked.connect(self._retry_failed_step)
+        actions.addWidget(self._btn_retry_failed)
+        actions.addStretch(1)
+        layout.addLayout(actions)
+        card.hide()
+        return card
 
     @property
     def _stop_text(self) -> str:
@@ -648,6 +691,7 @@ class RunWindow(QMainWindow):
     def _startup_failed(self, message: str, code: int) -> None:
         self._returncode = code
         self._progress.hide()
+        self._failure_card.hide()
         self._set_stopped_controls()
         self._btn_try_again.show()
         self._set_state("failed", "Could not start", _bounded(message, 240))
@@ -668,12 +712,38 @@ class RunWindow(QMainWindow):
         if item is not None:
             item.setIcon(spinner_pixmaps(ICON_SM)[self._spin_frame])
 
+    def _refresh_scope(self) -> None:
+        self._scope = describe_run_scope(self._extra_args)
+        self._is_dry_run = self._scope.startswith("Preview")
+        self._scope_label.setText(f"Scope · {_bounded(self._scope, 120)}")
+        self._scope_label.setToolTip(self._scope)
+
     def _try_again(self) -> None:
-        """Reset the monitor before starting a fresh run with the same scope."""
+        """Reset the monitor before starting a fresh run with the original scope."""
         if self.is_active:
             return
+        self._extra_args = list(self._base_extra_args)
+        self._refresh_scope()
+        self._restart()
+
+    def _retry_failed_step(self) -> None:
+        if self.is_active or self._retry_step is None:
+            return
+        dry_run = self._is_dry_run
+        self._extra_args = ["--only", self._retry_step]
+        if dry_run:
+            self._extra_args.append("--dry-run")
+        self._refresh_scope()
+        self._restart()
+
+    def _restart(self) -> None:
+        """Clear the previous run's state and start the configured command again."""
         self._btn_try_again.hide()
         self._btn_run_real.hide()
+        self._failure_card.hide()
+        self._failure_excerpt = ""
+        self._retry_step = None
+        self._failed_steps.clear()
         self._run_warnings.clear()
         self._transcript_incomplete = False
         self._warning_label.hide()
@@ -1491,12 +1561,14 @@ class RunWindow(QMainWindow):
         run_name = "Preview" if self._is_dry_run else "Update"
         if event.cancelled:
             self._progress.hide()
+            self._failure_card.hide()
             self._btn_try_again.show()
             summary = f"{run_name} stopped after {_format_elapsed(self._elapsed)}."
             self._set_state("skipped", f"{run_name} cancelled", summary)
             notice = f"{run_name} cancelled"
         elif event.returncode == 0:
             self._progress.show()
+            self._failure_card.hide()
             self._progress.setRange(0, 1)
             self._progress.setValue(1)
             notice = f"{run_name} finished"
@@ -1520,6 +1592,8 @@ class RunWindow(QMainWindow):
             summary = f"{detail}\n{reason}" if reason else detail
             self._set_state("failed", f"{run_name} failed", summary)
             self._subtitle_label.setToolTip(self._failure_reason(full=True) or "")
+            self._failed_steps = self._collect_failed_steps(failed)
+            self._show_failure_card(event.returncode)
             self._btn_try_again.show()
             # One default for keyboard and mouse alike; Diagnose stays secondary.
             self._btn_try_again.setDefault(True)
@@ -1540,6 +1614,80 @@ class RunWindow(QMainWindow):
         if not reason or full:
             return reason
         return _bounded(" ".join(reason.split()), 240)
+
+    def _collect_failed_steps(self, fallback: str | None) -> list[str]:
+        steps = [
+            name for name in self._step_order
+            if self._steps.get(name) is not None and self._steps[name].status == "failed"
+        ]
+        if not steps and fallback:
+            steps = [fallback]
+        return steps
+
+    def _collect_failure_excerpt(self, failed_steps: list[str]) -> str:
+        parts: list[str] = []
+        for name in failed_steps:
+            step = self._steps.get(name)
+            if step is None or not step.reason:
+                continue
+            parts.append(f"{name}: {step.reason.strip()}")
+        if parts:
+            return "\n".join(parts)
+        return self._log_tail()
+
+    def _log_tail(self) -> str:
+        if self._log_path is None or not self._log_path.is_file():
+            return ""
+        try:
+            text = self._log_path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return ""
+        lines = [line for line in strip_ansi(text).splitlines() if line.strip()]
+        return "\n".join(lines[-8:])[-800:]
+
+    def _show_failure_card(self, returncode: int) -> None:
+        excerpt = self._collect_failure_excerpt(self._failed_steps)
+        self._failure_excerpt = excerpt
+        failed = ", ".join(self._failed_steps) or "unknown"
+        lines = [
+            f"Exit code {returncode} · {self._scope} · {_format_elapsed(self._elapsed)}",
+            f"Failed step(s): {failed}",
+        ]
+        if excerpt:
+            lines.extend(["", excerpt])
+        summary = "\n".join(lines)
+        self._failure_summary.setText(_bounded(summary, 1600))
+        self._failure_summary.setToolTip(summary)
+        self._retry_step = next(
+            (
+                only for name in self._failed_steps
+                if (only := only_step_for_step(name)) is not None
+            ),
+            None,
+        )
+        self._btn_retry_failed.setVisible(self._retry_step is not None)
+        if self._retry_step is not None:
+            self._btn_retry_failed.setToolTip(
+                f"Run topgrade --only {self._retry_step} instead of the whole update"
+            )
+        self._failure_card.show()
+
+    def _diagnostics_text(self) -> str:
+        failed = ", ".join(self._failed_steps) or "unknown"
+        code = "unknown" if self._returncode is None else str(self._returncode)
+        return "\n".join([
+            "Uptray update failure",
+            f"Scope: {self._scope}",
+            f"Failed step(s): {failed}",
+            f"Exit code: {code}",
+            f"Duration: {_format_elapsed(self._elapsed)}",
+            "Error excerpt:",
+            self._failure_excerpt or "(no error lines captured)",
+            f"Log: {self._log_path or 'unavailable'}",
+        ])
+
+    def _copy_diagnostics(self) -> None:
+        QApplication.clipboard().setText(self._diagnostics_text())
 
     def _diagnose_prompt(self) -> str:
         return build_diagnose_prompt(

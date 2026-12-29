@@ -125,3 +125,12 @@ def test_exclusion_never_guesses_or_overwrites(tmp_path, monkeypatch) -> None:
     with pytest.raises(FileExistsError):
         exclude_future_step("rustup")
     assert path.read_text() == "# User file\n"
+
+
+def test_only_step_for_step_maps_known_headings_and_rejects_others() -> None:
+    from uptray.core.topgrade_config import only_step_for_step
+
+    assert only_step_for_step("System update") == "system"
+    assert only_step_for_step("  firmware   upgrades ") == "firmware"
+    assert only_step_for_step("Flatpak") == "flatpak"
+    assert only_step_for_step("Broken") is None

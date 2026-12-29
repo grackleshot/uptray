@@ -12,6 +12,7 @@
   <script src="qrc:///qtwebchannel/qwebchannel.js"></script>
   <script src="xterm.js"></script>
   <script src="addon-fit.js"></script>
+  <script src="addon-search.js"></script>
   <script>
     const term = new Terminal({
       cursorBlink: true,
@@ -22,6 +23,25 @@
     });
     const fit = new FitAddon.FitAddon();
     term.loadAddon(fit);
+    const search = new SearchAddon.SearchAddon();
+    term.loadAddon(search);
+    search.onDidChangeResults(({ resultIndex, resultCount }) => {
+      if (window.bridge && window.bridge.reportSearchResult) {
+        window.bridge.reportSearchResult(resultIndex, resultCount);
+      }
+    });
+    term.attachCustomKeyEventHandler((event) => {
+      if (
+        event.type === "keydown" &&
+        event.key.toLowerCase() === "f" &&
+        (event.ctrlKey || event.metaKey) &&
+        !event.altKey
+      ) {
+        if (window.bridge && window.bridge.requestFind) window.bridge.requestFind();
+        return false;
+      }
+      return true;
+    });
     term.open(document.getElementById("term"));
     fit.fit();
     term.onData((data) => {
@@ -30,6 +50,20 @@
       }
     });
     window.addEventListener("resize", () => fit.fit());
+    function searchOptions(caseSensitive) {
+      return {
+        caseSensitive: !!caseSensitive,
+        incremental: true,
+        decorations: {
+          matchBackground: "#665c00",
+          matchBorder: "#ffd54f",
+          matchOverviewRuler: "#ffd54f",
+          activeMatchBackground: "#ff8f00",
+          activeMatchBorder: "#ffffff",
+          activeMatchColorOverviewRuler: "#ff8f00",
+        },
+      };
+    }
     window.termApi = {
       write(text) { term.write(text); },
       clear() { term.clear(); },
@@ -37,6 +71,23 @@
       fit() { fit.fit(); },
       cols() { return term.cols; },
       rows() { return term.rows; },
+      search(query, caseSensitive) {
+        search.clearDecorations();
+        if (!query) {
+          if (window.bridge && window.bridge.reportSearchResult) {
+            window.bridge.reportSearchResult(-1, 0);
+          }
+          return;
+        }
+        search.findNext(query, searchOptions(caseSensitive));
+      },
+      findNext(query, caseSensitive) {
+        if (query) search.findNext(query, searchOptions(caseSensitive));
+      },
+      findPrevious(query, caseSensitive) {
+        if (query) search.findPrevious(query, searchOptions(caseSensitive));
+      },
+      clearSearch() { search.clearDecorations(); },
     };
   </script>
 </body>

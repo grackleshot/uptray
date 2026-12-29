@@ -32,6 +32,22 @@ ONLY_STEP_FOR_SOURCE: dict[str, str] = {
 # Checkers that mirror a topgrade step and therefore follow misc.only.
 _STEP_BACKED_CHECKERS = {"pacman", "aur", "flatpak", "firmware"}
 
+# Parsed output headings for the steps `--only` can be retried on.
+_ONLY_STEP_ALIASES: dict[str, str] = {
+    "system": "system",
+    "system update": "system",
+    "system packages": "system",
+    "system packages (pacman + aur)": "system",
+    "flatpak": "flatpak",
+    "firmware": "firmware",
+    "firmware upgrades": "firmware",
+}
+
+
+def only_step_for_step(name: str) -> str | None:
+    """Return the topgrade `--only` step matching a parsed output step, if known."""
+    return _ONLY_STEP_ALIASES.get(" ".join(name.split()).casefold())
+
 
 def _xdg_config_home() -> Path:
     return Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")

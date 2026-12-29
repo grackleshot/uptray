@@ -55,3 +55,39 @@ def test_fallback_redraw_and_resize(qapp, qtbot, monkeypatch) -> None:  # noqa: 
     widget.resize(400, 400)
     qtbot.waitUntil(lambda: sizes[-1][1] < wide)
     assert widget._fallback.lineWrapMode() == widget._fallback.LineWrapMode.NoWrap
+
+
+def test_fallback_ctrl_f_finds_navigates_and_esc_returns_focus(
+    qapp, qtbot, monkeypatch  # noqa: ANN001
+) -> None:
+    from PySide6.QtTest import QTest
+
+    monkeypatch.setattr(terminal_mod, "_WEBENGINE_AVAILABLE", False)
+    widget = TerminalWidget()
+    qtbot.addWidget(widget)
+    widget.resize(600, 300)
+    widget.show()
+    widget.write("alpha beta alpha\n")
+    assert widget._find_bar.isHidden()
+
+    event = QKeyEvent(
+        QKeyEvent.Type.KeyPress,
+        Qt.Key.Key_F,
+        Qt.KeyboardModifier.ControlModifier,
+        "f",
+    )
+    assert widget.eventFilter(widget._fallback, event) is True
+    assert not widget._find_bar.isHidden()
+    QTest.keyClicks(widget._find_bar.edit, "alpha")
+    assert widget._find_bar.count_label.text() == "1 of 2"
+    assert len(widget._fallback.extraSelections()) == 2
+
+    QTest.keyClick(widget._find_bar.edit, Qt.Key.Key_Return)
+    assert widget._find_bar.count_label.text() == "2 of 2"
+    QTest.keyClick(widget._find_bar.edit, Qt.Key.Key_Return, Qt.KeyboardModifier.ShiftModifier)
+    assert widget._find_bar.count_label.text() == "1 of 2"
+
+    QTest.keyClick(widget._find_bar.edit, Qt.Key.Key_Escape)
+    assert widget._find_bar.isHidden()
+    assert widget.focusWidget() is widget._fallback
+    assert widget._fallback.extraSelections() == []
