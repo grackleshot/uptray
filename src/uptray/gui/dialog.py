@@ -47,6 +47,7 @@ from uptray.core.run_metadata import describe_run_scope
 from uptray.core.text import count, listing, time_ago
 from uptray.core.topgrade_config import ONLY_STEP_FOR_SOURCE
 from uptray.core.topgrade_session import default_runs_dir, strip_ansi
+from uptray.gui.find_bar import FindBar, apply_text_matches, find_text_matches
 from uptray.gui.icons import ICON_MD, ICON_SM, ICON_XL, status_pixmap
 from uptray.gui.style import (
     apply_theme,
@@ -721,17 +722,19 @@ class RunLogsPanel(QWidget):
         self._text = QTextEdit()
         self._text.setReadOnly(True)
         self._text.setFont(QFontDatabase.systemFont(QFontDatabase.SystemFont.FixedFont))
-        self._find = QLineEdit()
-        self._find.setPlaceholderText("Find in log… (Ctrl+F)")
-        self._find.setAccessibleName("Find in log")
-        self._find.setClearButtonEnabled(True)
-        self._find.textChanged.connect(self._find_from_start)
-        self._find.returnPressed.connect(self._find_next)
+        self._find_bar = FindBar("Find in log…")
+        self._find = self._find_bar.edit
+        self._find_bar.changed.connect(self._find_from_start)
+        self._find_bar.next_requested.connect(self._find_next)
+        self._find_bar.prev_requested.connect(self._find_prev)
+        self._find_bar.closed.connect(self._close_find)
+        self._matches: list[QTextCursor] = []
+        self._match_index = -1
         find_shortcut = QShortcut(QKeySequence(QKeySequence.StandardKey.Find), self)
         find_shortcut.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
-        find_shortcut.activated.connect(self._focus_find)
+        find_shortcut.activated.connect(self._open_find)
         log_column = QVBoxLayout()
-        log_column.addWidget(self._find)
+        log_column.addWidget(self._find_bar)
         log_column.addWidget(self._text, 1)
         body.addLayout(log_column, 3)
         layout.addLayout(body, 1)
@@ -760,6 +763,10 @@ class RunLogsPanel(QWidget):
     def _show_row(self, row: int) -> None:
         if not 0 <= row < len(self._paths):
             return
+        self._matches = []
+        self._match_index = -1
+        self._text.setExtraSelections([])
+        self._find_bar.set_result(0, 0)
         path = self._paths[row]
         if not path.is_file():
             self._text.setPlainText("Transcript unavailable for this run.")
@@ -775,22 +782,53 @@ class RunLogsPanel(QWidget):
             # Open at the failure report, or at least at its Summary row.
             if not self._text.find(f"{step} failed:"):
                 self._text.find(f"{step}: FAILED")
+        if not self._find_bar.isHidden() and self._find_bar.query():
+            self._find_from_start()
 
-    def _focus_find(self) -> None:
-        self._find.setFocus()
-        self._find.selectAll()
+    def _open_find(self) -> None:
+        self._find_bar.open()
+
+    def _close_find(self) -> None:
+        self._matches = []
+        self._match_index = -1
+        self._text.setExtraSelections([])
+        self._text.setFocus()
 
     def _find_from_start(self) -> None:
-        self._text.moveCursor(QTextCursor.MoveOperation.Start)
-        self._find_next()
+        query = self._find_bar.query()
+        if not self._find_bar.isHidden() and query:
+            self._matches = find_text_matches(
+                self._text.document(), query, self._find_bar.case_sensitive()
+            )
+        else:
+            self._matches = []
+        self._match_index = 0 if self._matches else -1
+        self._apply_find()
 
     def _find_next(self) -> None:
-        needle = self._find.text()
-        if needle and not self._text.find(needle):
-            self._text.moveCursor(QTextCursor.MoveOperation.Start)  # wrap around
-            self._text.find(needle)
+        self._step_find(1)
+
+    def _find_prev(self) -> None:
+        self._step_find(-1)
+
+    def _step_find(self, delta: int) -> None:
+        if self._find_bar.isHidden() or not self._find_bar.query():
+            return
+        if not self._matches:
+            self._find_from_start()
+            return
+        self._match_index = (self._match_index + delta) % len(self._matches)
+        self._apply_find()
+
+    def _apply_find(self) -> None:
+        apply_text_matches(self._text, self._matches, self._match_index)
+        self._find_bar.set_result(self._match_index, len(self._matches))
 
     def keyPressEvent(self, event: QKeyEvent) -> None:  # noqa: N802
+        if event.key() == Qt.Key.Key_Escape and not self._find_bar.isHidden():
+            self._find_bar.close_bar()
+            event.accept()
+            return
         # Return in the find box searches again; the dialog must not take it as Close.
         if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter) and self._find.hasFocus():
             event.accept()
@@ -817,7 +855,7 @@ class ReviewLogDialog(QDialog):
         layout.setSpacing(12)
         layout.addWidget(_make_header("Run logs", "Full transcripts of past update runs"))
         self._panel = RunLogsPanel(current, runs_dir=runs_dir)
-        self._list = self._panel._list
+        self._list = self._panel._list  # noqa: SLF001 — exposes the list for callers
         layout.addWidget(self._panel, 1)
         btn_close = QPushButton("Close")
         btn_close.clicked.connect(self.close)

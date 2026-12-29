@@ -570,3 +570,41 @@ def test_run_log_opens_at_the_failure_and_finds_text(qapp, tmp_path) -> None:  #
     assert panel._text.textCursor().position() != first
     assert dialog.isVisible()  # Return searches again instead of closing the dialog
     dialog.close()
+
+
+def test_review_log_find_bar_highlights_counts_and_closes(qapp, tmp_path) -> None:  # noqa: ANN001
+    from uptray.gui.find_bar import FindBar
+
+    runs = tmp_path / "runs"
+    runs.mkdir()
+    log = runs / "20261117T120000Z-1-1.log"
+    log.write_text("needle one\nneedle two\nneedle three\n", encoding="utf-8")
+    panel = RunLogsPanel(runs_dir=runs)
+    panel.resize(700, 400)
+    panel.show()
+    assert panel._find_bar.isHidden()
+
+    shortcut = panel.findChild(QShortcut)
+    assert shortcut is not None
+    shortcut.activated.emit()
+    assert not panel._find_bar.isHidden()
+    assert panel.focusWidget() is panel._find
+
+    QTest.keyClicks(panel._find, "needle")
+    assert panel._find_bar.count_label.text() == "1 of 3"
+    assert len(panel._text.extraSelections()) == 3
+    assert panel._text.textCursor().selectedText() == "needle"
+
+    QTest.keyClick(panel._find, Qt.Key.Key_Return)
+    assert panel._find_bar.count_label.text() == "2 of 3"
+    QTest.keyClick(panel._find, Qt.Key.Key_Return, Qt.KeyboardModifier.ShiftModifier)
+    assert panel._find_bar.count_label.text() == "1 of 3"
+
+    panel._find_bar.case_button.click()
+    assert panel._find_bar.count_label.text() == "1 of 3"
+
+    QTest.keyClick(panel._find, Qt.Key.Key_Escape)
+    assert panel._find_bar.isHidden()
+    assert panel.focusWidget() is panel._text
+    assert panel._text.extraSelections() == []
+    assert panel.findChild(FindBar) is panel._find_bar

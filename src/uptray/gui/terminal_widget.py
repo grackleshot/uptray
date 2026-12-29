@@ -11,6 +11,8 @@ from PySide6.QtCore import QEvent, QObject, Qt, QTimer, QUrl, Signal, Slot
 from PySide6.QtGui import QKeyEvent, QResizeEvent, QShowEvent, QTextCursor
 from PySide6.QtWidgets import QPlainTextEdit, QVBoxLayout, QWidget
 
+from uptray.gui.find_bar import FindBar, apply_text_matches, find_text_matches
+
 if TYPE_CHECKING:
     from collections.abc import Callable
 
@@ -35,10 +37,20 @@ class _Bridge(QObject):
     """JS → Python input bridge for xterm.js."""
 
     input_received = Signal(str)
+    find_requested = Signal()
+    search_result = Signal(int, int)
 
     @Slot(str)
     def sendInput(self, data: str) -> None:  # noqa: N802 — JS API
         self.input_received.emit(data)
+
+    @Slot()
+    def requestFind(self) -> None:  # noqa: N802 — JS API
+        self.find_requested.emit()
+
+    @Slot(int, int)
+    def reportSearchResult(self, index: int, total: int) -> None:  # noqa: N802 — JS API
+        self.search_result.emit(index, total)
 
 
 class TerminalWidget(QWidget):
@@ -58,6 +70,14 @@ class TerminalWidget(QWidget):
         self._term_ready = not self._use_web
         self._pending: list[str] = []
         self._escape = ""
+        self._matches: list[QTextCursor] = []
+        self._match_index = -1
+        self._find_bar = FindBar("Find in terminal…")
+        self._find_bar.changed.connect(self._find_from_start)
+        self._find_bar.next_requested.connect(self._find_next)
+        self._find_bar.prev_requested.connect(self._find_prev)
+        self._find_bar.closed.connect(self._close_find)
+        layout.addWidget(self._find_bar)
         self._fallback = QPlainTextEdit()
         # Read-only display; keystrokes go to the PTY (including Backspace).
         self._fallback.setReadOnly(True)
@@ -78,6 +98,8 @@ class TerminalWidget(QWidget):
             )
             self._bridge = _Bridge()
             self._bridge.input_received.connect(self.input_ready.emit)
+            self._bridge.find_requested.connect(self._open_find)
+            self._bridge.search_result.connect(self._on_search_result)
             channel = QWebChannel(self._view.page())
             channel.registerObject("bridge", self._bridge)
             self._view.page().setWebChannel(channel)
@@ -160,6 +182,17 @@ class TerminalWidget(QWidget):
             bar.setValue(bar.maximum())
         else:
             bar.setValue(position)
+        if not self._find_bar.isHidden() and self._find_bar.query():
+            self._matches = find_text_matches(
+                self._fallback.document(),
+                self._find_bar.query(),
+                self._find_bar.case_sensitive(),
+            )
+            if self._matches:
+                self._match_index = min(max(0, self._match_index), len(self._matches) - 1)
+            else:
+                self._match_index = -1
+            self._apply_fallback_find()
 
     def focus_terminal(self) -> None:
         """Focus the terminal for keyboard input."""
@@ -170,6 +203,76 @@ class TerminalWidget(QWidget):
             )
         else:
             self._fallback.setFocus()
+
+    def _open_find(self) -> None:
+        self._find_bar.open()
+        if self._find_bar.query():
+            self._find_from_start()
+
+    def _close_find(self) -> None:
+        self._matches = []
+        self._match_index = -1
+        if self._view is not None:
+            if self._term_ready:
+                self._view.page().runJavaScript(
+                    "window.termApi && window.termApi.clearSearch()"
+                )
+        else:
+            self._fallback.setExtraSelections([])
+        self._find_bar.set_result(0, 0)
+        self.focus_terminal()
+
+    def _find_from_start(self) -> None:
+        if self._view is not None:
+            self._run_js_search("search")
+            return
+        query = self._find_bar.query()
+        self._matches = (
+            find_text_matches(
+                self._fallback.document(), query, self._find_bar.case_sensitive()
+            )
+            if query and not self._find_bar.isHidden()
+            else []
+        )
+        self._match_index = 0 if self._matches else -1
+        self._apply_fallback_find()
+
+    def _find_next(self) -> None:
+        if self._view is not None:
+            self._run_js_search("findNext")
+        else:
+            self._step_fallback_find(1)
+
+    def _find_prev(self) -> None:
+        if self._view is not None:
+            self._run_js_search("findPrevious")
+        else:
+            self._step_fallback_find(-1)
+
+    def _run_js_search(self, method: str) -> None:
+        if self._view is None or not self._term_ready:
+            return
+        query = json.dumps(self._find_bar.query())
+        case = "true" if self._find_bar.case_sensitive() else "false"
+        self._view.page().runJavaScript(
+            f"window.termApi && window.termApi.{method}({query}, {case})"
+        )
+
+    def _step_fallback_find(self, delta: int) -> None:
+        if self._find_bar.isHidden() or not self._find_bar.query():
+            return
+        if not self._matches:
+            self._find_from_start()
+            return
+        self._match_index = (self._match_index + delta) % len(self._matches)
+        self._apply_fallback_find()
+
+    def _apply_fallback_find(self) -> None:
+        apply_text_matches(self._fallback, self._matches, self._match_index)
+        self._find_bar.set_result(self._match_index, len(self._matches))
+
+    def _on_search_result(self, index: int, total: int) -> None:
+        self._find_bar.set_result(index, total)
 
     def _on_load(self, ok: bool) -> None:
         if not ok or self._view is None:
@@ -227,6 +330,14 @@ class TerminalWidget(QWidget):
         if watched is self._fallback and event.type() == QEvent.Type.KeyPress:
             assert isinstance(event, QKeyEvent)
             key = event.key()
+            if (
+                key == Qt.Key.Key_F
+                and event.modifiers()
+                & (Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.MetaModifier)
+                and not event.modifiers() & Qt.KeyboardModifier.AltModifier
+            ):
+                self._open_find()
+                return True
             if key in {Qt.Key.Key_Backspace, Qt.Key.Key_Delete}:
                 self.input_ready.emit("\x7f")
                 return True
